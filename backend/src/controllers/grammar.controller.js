@@ -1,13 +1,12 @@
 import User from "../models/User.js";
 import { explanationSchema } from "../lib/aiSchemas.js";
-import { completeJSON } from "../lib/llm.js";
+import { completeWithFallback } from "../lib/llm.js";
 import { embedText } from "../lib/embeddings.js";
 import { retrieveSimilarSentences } from "../lib/retrieval.js";
 import { pairKey } from "../lib/langCodes.js";
+import { PRIMARY } from "../lib/models.js";
 
 const EXPLAIN_DAILY_LIMIT = 10;
-const EXPLAIN_MODEL = "openai/gpt-4o-mini";
-const FALLBACK_MODEL = "google/gemini-2.5-flash";
 const CITATION_K = 5;
 
 // Bump on every change to buildExplainPrompt (grammar has its own version
@@ -78,13 +77,7 @@ export async function explainSentence(req, res) {
       meta: { citationCount: citations.length },
     };
 
-    let data;
-    try {
-      data = await completeJSON({ ...base, model: EXPLAIN_MODEL });
-    } catch (primaryError) {
-      console.error("[Grammar] Primary model failed, trying fallback:", primaryError.message);
-      data = await completeJSON({ ...base, model: FALLBACK_MODEL, fallbackUsed: true });
-    }
+    const data = await completeWithFallback({ ...base, primary: PRIMARY });
 
     await User.findByIdAndUpdate(req.user._id, {
       explainUsage: { count: currentCount + 1, lastDate: today },
@@ -97,6 +90,11 @@ export async function explainSentence(req, res) {
     });
   } catch (error) {
     console.error("[Grammar] Error in explainSentence:", error.message);
-    res.status(502).json({ message: "The grammar tutor is temporarily unavailable. Please try again shortly." });
+    const quotaExhausted = error.errorType === "quota_exhausted";
+    res.status(quotaExhausted ? 503 : 502).json({
+      message: quotaExhausted
+        ? "Free AI limit reached. Please try again later."
+        : "The grammar tutor is temporarily unavailable. Please try again shortly.",
+    });
   }
 }

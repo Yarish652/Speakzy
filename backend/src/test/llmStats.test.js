@@ -70,30 +70,47 @@ describe("GET /api/admin/llm-stats", () => {
     // inserts that may have landed after another file's cleanup.
     await LlmCall.deleteMany({});
     await LlmCall.create([
-      { feature: "flashcards", model: "openai/gpt-4o-mini", latencyMs: 1000, success: true, costUsd: 0.001, promptTokens: 200, completionTokens: 100, promptVersion: "v1" },
-      { feature: "flashcards", model: "openai/gpt-4o-mini", latencyMs: 2000, success: true, costUsd: 0.002, promptTokens: 300, completionTokens: 150, promptVersion: "v1" },
-      { feature: "flashcards", model: "google/gemini-2.5-flash", latencyMs: 1500, success: true, fallbackUsed: true, costUsd: 0.001 },
-      { feature: "flashcards", model: "openai/gpt-4o-mini", latencyMs: 800, success: false, errorType: "http_500" },
+      { feature: "flashcards", model: "gemini-3.5-flash-lite", latencyMs: 1000, success: true, promptTokens: 200, completionTokens: 100, promptVersion: "v1" },
+      { feature: "flashcards", model: "gemini-3.5-flash-lite", latencyMs: 2000, success: true, promptTokens: 300, completionTokens: 150, promptVersion: "v1" },
+      { feature: "flashcards", model: "google/gemma-4-31b-it:free", latencyMs: 1500, success: true, fallbackUsed: true },
+      { feature: "flashcards", model: "gemini-3.5-flash-lite", latencyMs: 800, success: false, errorType: "http_500", createdAt: new Date(Date.now() - 2000) },
+      { feature: "flashcards", model: "gemini-3.5-flash-lite", latencyMs: 900, success: false, errorType: "http_500", createdAt: new Date(Date.now() - 1000) },
+      { feature: "flashcards", model: "google/gemma-4-31b-it:free", latencyMs: 950, success: false, errorType: "http_429" },
       { feature: "flashcards", model: "(cache)", latencyMs: 5, success: true, cacheHit: true },
     ]);
 
     const res = await agent.get("/api/admin/llm-stats").set("X-Forwarded-For", freshIp());
 
     expect(res.status).toBe(200);
-    expect(res.body.totals.calls).toBe(5);
+    expect(res.body.totals.calls).toBe(7);
     expect(res.body.totals.cacheHits).toBe(1);
-    expect(res.body.totals.failures).toBe(1);
+    expect(res.body.totals.failures).toBe(3);
     expect(res.body.totals.fallbacks).toBe(1);
-    expect(res.body.totals.cacheHitRate).toBeCloseTo(0.2);
+    expect(res.body.totals.cacheHitRate).toBeCloseTo(1 / 7);
 
-    const gptRow = res.body.byFeatureModel.find((r) => r.model === "openai/gpt-4o-mini");
-    expect(gptRow.calls).toBe(3);
-    expect(gptRow.successRate).toBeCloseTo(2 / 3);
-    expect(gptRow.p50LatencyMs).toBeGreaterThanOrEqual(800);
-    expect(gptRow.p95LatencyMs).toBeLessThanOrEqual(2000);
-    expect(gptRow.promptTokens).toBe(500);
+    const primaryRow = res.body.byFeatureModel.find((r) => r.model === "gemini-3.5-flash-lite");
+    expect(primaryRow.calls).toBe(4);
+    expect(primaryRow.successRate).toBeCloseTo(0.5);
+    expect(primaryRow.p50LatencyMs).toBeGreaterThanOrEqual(800);
+    expect(primaryRow.p95LatencyMs).toBeLessThanOrEqual(2000);
+    expect(primaryRow.promptTokens).toBe(500);
+    expect(primaryRow.errorTypes).toEqual({ http_500: 2 });
+    expect(res.body.recentFailures).toHaveLength(2);
+    expect(res.body.recentFailures[0]).toMatchObject({
+      model: "google/gemma-4-31b-it:free",
+      errorType: "http_429",
+      count: 1,
+    });
+    const primaryFailures = res.body.recentFailures.find(
+      (failure) => failure.model === "gemini-3.5-flash-lite"
+    );
+    expect(primaryFailures.errorType).toBe("http_500");
+    expect(primaryFailures.count).toBe(2);
+    expect(new Date(primaryFailures.latestAt).getTime()).toBeGreaterThan(
+      Date.now() - 1500
+    );
 
     expect(res.body.daily).toHaveLength(1);
-    expect(res.body.daily[0].calls).toBe(5);
+    expect(res.body.daily[0].calls).toBe(7);
   });
 });

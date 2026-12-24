@@ -70,7 +70,9 @@ const GrammarExplainModal = ({ sentence, onClose }) => {
 
         {error && !limitReached && (
           <p className="py-4 text-sm text-center text-error">
-            Couldn't reach the grammar tutor. Please try again.
+            {error?.response?.status === 503
+              ? error.response.data?.message || "Free AI limit reached. Please try again later."
+              : "Couldn't reach the grammar tutor. Please try again."}
           </p>
         )}
 
@@ -118,6 +120,9 @@ const GrammarExplainModal = ({ sentence, onClose }) => {
                 Ask
               </button>
             </div>
+            <p className="mt-1 text-[11px] text-base-content/50">
+              Sent to third-party AI services. Don't include personal information.
+            </p>
 
             {typeof data.remaining === "number" && (
               <p className="mt-2 text-right text-xs text-base-content/40 tabular-nums">

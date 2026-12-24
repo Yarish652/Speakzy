@@ -48,7 +48,7 @@ const AdminStatsPage = () => {
     );
   }
 
-  const { totals, byFeatureModel, daily } = data;
+  const { totals, byFeatureModel, daily, recentFailures } = data;
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 flex flex-col gap-6 max-w-5xl">
@@ -67,6 +67,41 @@ const AdminStatsPage = () => {
       </div>
 
       <div className="rounded-2xl bg-base-200 border border-base-300 p-5">
+        <h2 className="text-sm font-semibold mb-3">Recent failures</h2>
+        <div className="overflow-x-auto">
+          <table className="table table-sm">
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Error type</th>
+                <th className="text-right">Count</th>
+                <th className="text-right">Latest time</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(recentFailures || []).map((row) => (
+                <tr key={`${row.model}-${row.errorType}`}>
+                  <td className="font-mono text-xs">{row.model}</td>
+                  <td>{row.errorType}</td>
+                  <td className="text-right tabular-nums">{row.count}</td>
+                  <td className="text-right tabular-nums">
+                    {new Date(row.latestAt).toLocaleString()}
+                  </td>
+                </tr>
+              ))}
+              {(!recentFailures || recentFailures.length === 0) && (
+                <tr>
+                  <td colSpan={4} className="text-center text-base-content/50 py-6">
+                    No failures recorded.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="rounded-2xl bg-base-200 border border-base-300 p-5">
         <h2 className="text-sm font-semibold mb-3">By feature and model</h2>
         <div className="overflow-x-auto">
           <table className="table table-sm">
@@ -81,6 +116,7 @@ const AdminStatsPage = () => {
                 <th className="text-right">p95 ms</th>
                 <th className="text-right">Tokens in/out</th>
                 <th className="text-right">Cost</th>
+                <th>Error types</th>
               </tr>
             </thead>
             <tbody>
@@ -97,11 +133,16 @@ const AdminStatsPage = () => {
                     {row.promptTokens}/{row.completionTokens}
                   </td>
                   <td className="text-right tabular-nums">{formatCost(row.costUsd)}</td>
+                  <td className="text-xs">
+                    {Object.entries(row.errorTypes || {})
+                      .map(([type, count]) => `${type} (${count})`)
+                      .join(", ") || "-"}
+                  </td>
                 </tr>
               ))}
               {byFeatureModel.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="text-center text-base-content/50 py-6">
+                  <td colSpan={10} className="text-center text-base-content/50 py-6">
                     No LLM calls recorded yet. Generate some flashcards first.
                   </td>
                 </tr>

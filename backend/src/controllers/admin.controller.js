@@ -41,6 +41,15 @@ export async function getLlmStats(req, res) {
                 costUsd: { $sum: "$costUsd" },
                 promptTokens: { $sum: "$promptTokens" },
                 completionTokens: { $sum: "$completionTokens" },
+                errorTypes: {
+                  $push: {
+                    $cond: [
+                      { $and: [{ $eq: ["$success", false] }, { $ne: ["$errorType", ""] }] },
+                      "$errorType",
+                      null,
+                    ],
+                  },
+                },
               },
             },
             { $sort: { calls: -1 } },
@@ -56,6 +65,17 @@ export async function getLlmStats(req, res) {
               },
             },
             { $sort: { _id: 1 } },
+          ],
+          recentFailures: [
+            { $match: { success: false, errorType: { $ne: "" } } },
+            {
+              $group: {
+                _id: { model: "$model", errorType: "$errorType" },
+                count: { $sum: 1 },
+                latestAt: { $max: "$createdAt" },
+              },
+            },
+            { $sort: { latestAt: -1 } },
           ],
         },
       },
@@ -74,6 +94,10 @@ export async function getLlmStats(req, res) {
       },
       byFeatureModel: result.byFeatureModel.map((row) => {
         const sorted = [...row.latencies].sort((a, b) => a - b);
+        const errorTypes = row.errorTypes.reduce((counts, errorType) => {
+          if (errorType) counts[errorType] = (counts[errorType] || 0) + 1;
+          return counts;
+        }, {});
         return {
           feature: row._id.feature,
           model: row._id.model,
@@ -85,6 +109,7 @@ export async function getLlmStats(req, res) {
           costUsd: row.costUsd,
           promptTokens: row.promptTokens,
           completionTokens: row.completionTokens,
+          errorTypes,
         };
       }),
       daily: result.daily.map((day) => ({
@@ -92,6 +117,12 @@ export async function getLlmStats(req, res) {
         calls: day.calls,
         costUsd: day.costUsd,
         failures: day.failures,
+      })),
+      recentFailures: result.recentFailures.map((row) => ({
+        model: row._id.model,
+        errorType: row._id.errorType,
+        count: row.count,
+        latestAt: row.latestAt,
       })),
     });
   } catch (error) {

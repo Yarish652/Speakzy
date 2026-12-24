@@ -38,8 +38,8 @@ Speakzy pairs people who want to learn each other's languages. You pick your nat
 - **Real-time 1:1 chat** with typing indicators and unread-message notifications (powered by Stream Chat).
 - **Video calling** with a shareable in-chat call link (powered by Stream Video).
 - **AI vocabulary flashcards** - generates 5 beginner (A1) cards per themed set for your language pair, with:
-  - a **primary/fallback model strategy** (GPT-4o-mini falling back to Gemini Flash) so a single provider outage doesn't break the feature,
-  - a **per-user daily quota** to control cost,
+  - a **free-tier primary/fallback strategy** (direct Google Gemini, then OpenRouter Gemma) so a single provider outage doesn't break the feature,
+  - a **per-user daily quota** to bound usage,
   - **response caching** so repeat views are served from the database instead of re-calling the LLM, and
   - **schema-validated LLM output** (Zod) so malformed generations are retried instead of reaching users.
 - **Study tracking** - every card you reveal is recorded server-side, so your "words studied" stats follow your account across devices (and feed personalization).
@@ -58,7 +58,7 @@ Speakzy pairs people who want to learn each other's languages. You pick your nat
 |------------|--------------|
 | Frontend   | React 19, Vite, React Router 7, TanStack Query, Zustand, Tailwind CSS + daisyUI, Stream Chat/Video React SDKs |
 | Backend    | Node.js, Express, MongoDB + Mongoose, JWT, bcryptjs, Zod, Helmet, express-rate-limit |
-| AI         | OpenRouter (GPT-4o-mini primary, Gemini 2.5 Flash fallback), Gemini embeddings |
+| AI         | Google Gemini free tier (primary and embeddings), OpenRouter free models (fallback and eval judge) |
 | Realtime   | Stream Chat & Stream Video |
 | Testing/CI | Vitest, Supertest, GitHub Actions (with a MongoDB service container) |
 | Hosting    | Render |
@@ -100,7 +100,8 @@ Speakzy/
 - Node.js v18+ and npm
 - MongoDB (local, or a MongoDB Atlas connection string)
 - A [Stream](https://getstream.io/) account (API key + secret)
-- An [OpenRouter](https://openrouter.ai/) API key (for the AI flashcards)
+- A [Google AI Studio](https://aistudio.google.com/) API key (for primary generation and embeddings)
+- An [OpenRouter](https://openrouter.ai/) API key (for the free-tier fallback and eval judge)
 
 ### 1. Clone and install
 
@@ -126,16 +127,44 @@ MONGO_URI=mongodb://localhost:27017/speakzy
 JWT_SECRET_KEY=your_strong_random_secret
 STREAM_API_KEY=your_stream_api_key
 STREAM_API_SECRET=your_stream_api_secret
+# OpenRouter key for free-tier fallback and judge
 OPENROUTER_API_KEY=your_openrouter_api_key
 # optional: comma-separated emails allowed to view /admin LLM stats
 ADMIN_EMAILS=you@example.com
-# optional: Google AI Studio key for embeddings (activates RAG-personalized
-# flashcards; without it, generation still works via the exclusion list)
+# Google AI Studio key for Gemini primary and embeddings/RAG
 GEMINI_API_KEY=your_gemini_api_key
+# defaults to true; blocks paid OpenRouter model IDs
+FREE_TIER_ONLY=true
+# optional model ID overrides; leave unset to use backend/src/lib/models.js defaults
+# PRIMARY_MODEL=
+# FALLBACK_MODEL=
+# JUDGE_MODEL=
 # optional: "memory" (default, works everywhere) or "atlas" ($vectorSearch,
 # requires an Atlas vector index named studiedword_embedding)
 VECTOR_DRIVER=memory
 ```
+
+Speakzy defaults to direct Google `gemini-3.5-flash-lite`, with
+`google/gemma-4-31b-it:free` as the OpenRouter fallback and
+`z-ai/glm-5.3:free` as the eval judge. `FREE_TIER_ONLY=true` blocks any
+OpenRouter model ID that does not end in `:free` before making a request.
+Do not disable this guard for a free-only deployment. Google project billing
+must also be disabled: the application cannot determine whether Google will
+bill a key's project.
+
+OpenRouter free models are limited to 20 requests/minute and 50/day on
+accounts with little or no purchased credit; fallback and judge requests share
+that allowance. Google limits vary by model and project. When both providers
+are rate-limited, Speakzy shows a retry-later message without decrementing the
+user's daily generation quota.
+
+Free-tier Gemini prompts may be used by Google to improve its products. Grammar
+questions and example sentences are sent to third-party AI services; don't
+include personal information. Speakzy does not add account names, emails, IDs,
+or bios to AI prompts.
+
+Run `cd backend && npm run canary` to check both configured providers
+independently. The canary requires both API keys.
 
 > Generate a strong JWT secret with:
 > `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
@@ -178,11 +207,11 @@ The LLM pipeline has its own regression suite ([`backend/evals/`](backend/evals/
 cd backend
 npm run eval          # Tier 1: deterministic checks (schema, category,
                       # romanization, script sanity, duplicates, exclusions)
-npm run eval:judge    # Tier 2: LLM-as-judge quality scoring with committed
-                      # per-prompt-version baselines (drift detection)
+npm run eval:judge    # Tier 2: LLM-as-judge quality scoring with baselines
+                      # keyed by prompt, generator, and judge
 ```
 
-The judge model (Gemini) is a different family from the generator (GPT) to avoid self-preference bias. Tier 1 runs in CI on backend changes; Tier 2 runs weekly - see [`.github/workflows/ai-evals.yml`](.github/workflows/ai-evals.yml). On its first run the suite caught a delisted fallback model and an unbounded `max_tokens` - it paid for itself on day one.
+The generator is direct Google Gemini and the judge is OpenRouter GLM, from different model families to reduce self-preference bias. Tier 1 disables fallback to measure the primary honestly; calls run sequentially with spacing and bounded `Retry-After` handling. Judge runs require an explicitly created matching baseline (`npm run eval:judge -- --write-baseline`); the legacy `v2.json` is not compared to the new judge. On HTTP 429, evals stop with a quota-exhausted report and a non-zero exit. These live scripts are not part of the regular backend tests. Tier 1 runs in CI only when AI implementation, prompts, tests, or evals change; Tier 2 runs weekly and manually. Both provider keys are required where the workflow runs. A daily/manual canary checks primary and fallback independently. See [`.github/workflows/ai-evals.yml`](.github/workflows/ai-evals.yml) and [`.github/workflows/ai-canary.yml`](.github/workflows/ai-canary.yml).
 
 ---
 

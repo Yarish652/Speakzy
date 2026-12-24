@@ -73,6 +73,8 @@ const FlashcardWidget = () => {
     onError: (err) => {
       if (err?.response?.status === 429) {
         queryClient.setQueryData(["flashcards"], (prev) => ({ ...prev, remaining: 0 }));
+      } else if (err?.response?.status === 503) {
+        toast.error(err.response.data?.message || "Free AI limit reached. Please try again later.");
       } else {
         toast.error("Couldn't generate a new lesson. Please try again.");
       }
@@ -242,7 +244,11 @@ const FlashcardWidget = () => {
 
       {isError && !limitReached && (
         <div className="flex flex-col items-center justify-center py-10 gap-3 text-center">
-          <p className="text-sm text-error">Failed to load cards. Please try again.</p>
+          <p className="text-sm text-error">
+            {error?.response?.status === 503
+              ? error.response.data?.message || "Free AI limit reached. Please try again later."
+              : "Failed to load cards. Please try again."}
+          </p>
           <button className="btn btn-sm btn-outline" onClick={() => queryClient.invalidateQueries({ queryKey: ["flashcards"] })}>Retry</button>
         </div>
       )}

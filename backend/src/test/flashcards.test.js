@@ -10,6 +10,10 @@ vi.mock("../models/User.js", () => ({
   },
 }));
 
+vi.mock("../lib/embeddings.js", () => ({
+  embedText: vi.fn(async () => null),
+}));
+
 // Valid ObjectId string: LlmCall.userId casts it, and the mocked
 // User.findByIdAndUpdate still receives it verbatim for assertions.
 const USER_ID = new mongoose.Types.ObjectId().toString();
@@ -50,10 +54,41 @@ function normalizedCard(card) {
   };
 }
 
+function mockGoogleSet(card) {
+  return {
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
+      candidates: [{
+        content: {
+          parts: [{
+            text: JSON.stringify({ flashcards: [card] }),
+          }],
+        },
+      }],
+    }),
+  };
+}
+
+function mockOpenRouterSet(card) {
+  return {
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
+      choices: [{
+        message: {
+          content: JSON.stringify({ flashcards: [card] }),
+        },
+      }],
+    }),
+  };
+}
+
 describe("flashcard controller", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.OPENROUTER_API_KEY = "test-key";
+    process.env.GEMINI_API_KEY = "test-gemini-key";
     vi.stubGlobal("fetch", vi.fn());
   });
 
@@ -87,12 +122,9 @@ describe("flashcard controller", () => {
     const req = buildReq();
     const res = buildRes();
 
-    globalThis.fetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        choices: [{ message: { content: '{"flashcards":[{"nativeWord":"pain","targetWord":"bread","category":"food"}]}' } }],
-      }),
-    });
+    globalThis.fetch.mockResolvedValueOnce(
+      mockGoogleSet({ nativeWord: "pain", targetWord: "bread", category: "food" })
+    );
 
     await getFlashcards(req, res);
 
@@ -113,6 +145,7 @@ describe("flashcard controller", () => {
   });
 
   it("falls back to the secondary model when the primary one fails", async () => {
+    process.env.GEMINI_API_KEY = "test-gemini-key";
     const req = buildReq();
     const res = buildRes();
 
@@ -122,18 +155,15 @@ describe("flashcard controller", () => {
         status: 500,
         text: async () => "primary failed",
       })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          choices: [{ message: { content: '{"flashcards":[{"nativeWord":"bonjour","targetWord":"hello","category":"greetings"}]}' } }],
-        }),
-      });
+      .mockResolvedValueOnce(
+        mockOpenRouterSet({ nativeWord: "bonjour", targetWord: "hello", category: "greetings" })
+      );
 
     await getNextFlashcards(req, res);
 
     expect(fetch).toHaveBeenCalledTimes(2);
-    expect(fetch.mock.calls[0][1].body).toContain("openai/gpt-4o-mini");
-    expect(fetch.mock.calls[1][1].body).toContain("google/gemini-2.5-flash");
+    expect(fetch.mock.calls[0][0]).toContain("/models/gemini-3.5-flash-lite:generateContent");
+    expect(fetch.mock.calls[1][1].body).toContain("google/gemma-4-31b-it:free");
     expect(User.findByIdAndUpdate).toHaveBeenCalledWith(USER_ID, {
       flashcardUsage: {
         count: 1,
@@ -145,25 +175,26 @@ describe("flashcard controller", () => {
     expect(res.status).toHaveBeenCalledWith(200);
   });
 
-  it("treats schema-invalid LLM output as a failure and falls back", async () => {
+  it("treats schema-invalid primary output as a failure and falls back", async () => {
     const req = buildReq();
     const res = buildRes();
 
     globalThis.fetch
-      // Primary returns parseable JSON, but the card is missing targetWord —
-      // schema validation must reject it and trigger the fallback model.
+      // Primary returns parseable JSON, but the card is missing targetWord.
       .mockResolvedValueOnce({
         ok: true,
-        json: async () => ({
-          choices: [{ message: { content: '{"flashcards":[{"nativeWord":"pain","category":"food"}]}' } }],
+        status: 200,
+        text: async () => JSON.stringify({
+          candidates: [{
+            content: {
+              parts: [{ text: '{"flashcards":[{"nativeWord":"pain","category":"food"}]}' }],
+            },
+          }],
         }),
       })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          choices: [{ message: { content: '{"flashcards":[{"nativeWord":"pain","targetWord":"bread","category":"food"}]}' } }],
-        }),
-      });
+      .mockResolvedValueOnce(
+        mockOpenRouterSet({ nativeWord: "pain", targetWord: "bread", category: "food" })
+      );
 
     await getNextFlashcards(req, res);
 
@@ -179,68 +210,124 @@ describe("flashcard controller", () => {
     expect(res.status).toHaveBeenCalledWith(200);
   });
 
-  it("records an LlmCall with tokens, cost, and prompt version on success", async () => {
+  it("records primary Google usage and zero free-tier cost", async () => {
     const req = buildReq();
     const res = buildRes();
 
     globalThis.fetch.mockResolvedValueOnce({
       ok: true,
-      json: async () => ({
-        choices: [{ message: { content: '{"flashcards":[{"nativeWord":"pain","targetWord":"bread","category":"food"}]}' } }],
-        usage: { prompt_tokens: 200, completion_tokens: 100 },
+      status: 200,
+      text: async () => JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                flashcards: [{ nativeWord: "pain", targetWord: "bread", category: "food" }],
+              }),
+            }],
+          },
+        }],
+        usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 100 },
       }),
     });
 
     await getFlashcards(req, res);
 
-    // logLlmCall is fire-and-forget, so poll for the insert to land. Filter
-    // by this test's unique token count — stragglers from sibling tests have
-    // no usage data, so they can't be confused with this doc.
     await vi.waitFor(async () => {
       const call = await LlmCall.findOne({ promptTokens: 200 });
       expect(call).toBeTruthy();
-      expect(call.model).toBe("openai/gpt-4o-mini");
+      expect(call.model).toBe("gemini-3.5-flash-lite");
       expect(call.promptVersion).toBe(PROMPT_VERSION);
       expect(call.completionTokens).toBe(100);
-      expect(call.costUsd).toBeGreaterThan(0);
+      expect(call.costUsd).toBe(0);
       expect(call.fallbackUsed).toBe(false);
       expect(call.userId.toString()).toBe(USER_ID);
     });
   });
 
-  it("records both the failed primary and the successful fallback call", async () => {
+  it("records the failed primary Google call and successful free OpenRouter fallback", async () => {
     const req = buildReq();
     const res = buildRes();
 
     globalThis.fetch
-      .mockResolvedValueOnce({ ok: false, status: 500, text: async () => "primary failed" })
       .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          choices: [{ message: { content: '{"flashcards":[{"nativeWord":"pain","targetWord":"bread","category":"food"}]}' } }],
-        }),
-      });
+        ok: false,
+        status: 500,
+        text: async () => "primary failed",
+      })
+      .mockResolvedValueOnce(
+        mockOpenRouterSet({ nativeWord: "pain", targetWord: "bread", category: "food" })
+      );
 
     await getNextFlashcards(req, res);
 
     await vi.waitFor(async () => {
       const failed = await LlmCall.findOne({ success: false });
       const succeeded = await LlmCall.findOne({ success: true });
-      expect(failed.model).toBe("openai/gpt-4o-mini");
+      expect(failed.model).toBe("gemini-3.5-flash-lite");
       expect(failed.errorType).toBe("http_500");
       expect(failed.fallbackUsed).toBe(false);
-      expect(succeeded.model).toBe("google/gemini-2.5-flash");
+      expect(succeeded.model).toBe("google/gemma-4-31b-it:free");
       expect(succeeded.fallbackUsed).toBe(true);
+      expect(succeeded.costUsd).toBe(0);
     });
   });
 
+  it("falls back to OpenRouter if the Google key is missing", async () => {
+    delete process.env.GEMINI_API_KEY;
+    globalThis.fetch.mockResolvedValueOnce(
+      mockOpenRouterSet({ nativeWord: "pain", targetWord: "bread", category: "food" })
+    );
+
+    const res = buildRes();
+    await getNextFlashcards(buildReq(), res);
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toContain("openrouter.ai");
+    expect(fetch.mock.calls[0][1].body).toContain("google/gemma-4-31b-it:free");
+    expect(res.status).toHaveBeenCalledWith(200);
+  });
+
+  it("returns 503 without consuming quota when both free providers are rate-limited", async () => {
+    globalThis.fetch.mockResolvedValue({
+      ok: false,
+      status: 429,
+      text: async () => "private provider error",
+    });
+
+    const res = buildRes();
+    await getNextFlashcards(buildReq(), res);
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.json.mock.calls[0][0].message).toBe(
+      "Free AI limit reached. Please try again later."
+    );
+  });
+
+  it("keeps cached review cards available during free-provider rate limits", async () => {
+    const cachedCards = [{ targetWord: "bonjour", category: "greetings" }];
+    const res = buildRes();
+    await getFlashcards(buildReq({
+      flashcardUsage: { count: 1, lastDate: today(), cards: cachedCards },
+    }), res);
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.json).toHaveBeenCalledWith({ flashcards: cachedCards, remaining: 4 });
+  });
+
   it("records a cache-hit LlmCall when serving today's cached set", async () => {
-    // Distinct user id so this test's cache-hit doc can't be confused with a
-    // straggler insert from the other cached-set test in this file.
     const cacheUserId = new mongoose.Types.ObjectId().toString();
     const req = buildReq({
       _id: cacheUserId,
-      flashcardUsage: { count: 2, lastDate: today(), cards: [{ targetWord: "bonjour" }], category: "food" },
+      flashcardUsage: {
+        count: 2,
+        lastDate: today(),
+        cards: [{ targetWord: "bonjour" }],
+        category: "food",
+      },
     });
     const res = buildRes();
 
@@ -260,12 +347,9 @@ describe("flashcard controller", () => {
     const req = buildReq();
     const res = buildRes();
 
-    globalThis.fetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        choices: [{ message: { content: '{"flashcards":[{"nativeWord":"pain","targetWord":"bread","category":"food"}]}' } }],
-      }),
-    });
+    globalThis.fetch.mockResolvedValueOnce(
+      mockGoogleSet({ nativeWord: "pain", targetWord: "bread", category: "food" })
+    );
 
     await getFlashcards(req, res);
 
