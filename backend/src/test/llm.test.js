@@ -43,6 +43,8 @@ describe("LLM providers", () => {
     if (ORIGINAL_GEMINI_KEY === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = ORIGINAL_GEMINI_KEY;
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("uses direct Google Gemini as primary with minimal thinking and free cost", async () => {
@@ -86,10 +88,98 @@ describe("LLM providers", () => {
       expect(call.promptTokens).toBe(11);
       expect(call.completionTokens).toBe(9);
       expect(call.costUsd).toBe(0);
+      expect(call.provider).toBe(PRIMARY.provider);
     });
   });
 
-  it.each([401, 402, 404, 429])(
+  it("retries temporary provider errors only when enabled and creates a fresh timeout signal", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    globalThis.fetch
+      .mockResolvedValueOnce(response({ error: "temporary" }, 503))
+      .mockResolvedValueOnce(googleResponse());
+
+    const pending = completeJSON({
+      feature: "eval",
+      ...PRIMARY,
+      prompt: "Return JSON",
+      maxProviderRetries: 1,
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(pending).resolves.toEqual({ answer: "ok" });
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][1].signal).not.toBe(fetch.mock.calls[1][1].signal);
+  });
+
+  it("honors Retry-After for temporary errors and caps retries at two", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    globalThis.fetch
+      .mockResolvedValueOnce(response({}, 503, { "retry-after": "2" }))
+      .mockResolvedValueOnce(response({}, 504))
+      .mockResolvedValueOnce(response({}, 503));
+
+    const pending = completeJSON({
+      feature: "eval",
+      ...PRIMARY,
+      prompt: "Return JSON",
+      maxProviderRetries: 20,
+    });
+    const rejected = expect(pending).rejects.toMatchObject({ errorType: "http_503" });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(15000);
+    await rejected;
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ["HTTP 500", () => response({}, 500)],
+    ["HTTP 502", () => response({}, 502)],
+    ["HTTP 503", () => response({}, 503)],
+    ["HTTP 504", () => response({}, 504)],
+    ["timeout", () => {
+      const error = new Error("timeout");
+      error.name = "TimeoutError";
+      return Promise.reject(error);
+    }],
+    ["network error", () => Promise.reject(new TypeError("network failure"))],
+  ])("retries %s with bounded backoff", async (_name, firstAttempt) => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    globalThis.fetch
+      .mockImplementationOnce(firstAttempt)
+      .mockResolvedValueOnce(googleResponse());
+
+    const pending = completeJSON({
+      feature: "eval",
+      ...PRIMARY,
+      prompt: "Return JSON",
+      maxProviderRetries: 1,
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(pending).resolves.toEqual({ answer: "ok" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not wait before using the user-facing fallback after a temporary error", async () => {
+    vi.useFakeTimers();
+    globalThis.fetch
+      .mockResolvedValueOnce(response({ error: "temporary" }, 503))
+      .mockResolvedValueOnce(openRouterResponse("fallback"));
+
+    await expect(completeWithFallback({
+      feature: "test",
+      prompt: "Return JSON",
+      schema: z.object({ answer: z.string() }),
+    })).resolves.toEqual({ answer: "fallback" });
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([400, 401, 402, 403, 404, 429])(
     "uses the free OpenRouter fallback after Google HTTP %i",
     async (status) => {
       globalThis.fetch

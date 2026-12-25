@@ -23,6 +23,9 @@ const CATEGORIES = [
   "food", "travel", "family", "university", "shopping",
   "work", "numbers", "greetings", "emotions", "home",
 ];
+const LATIN_SCRIPT_LANGUAGES = new Set([
+  "english", "french", "spanish", "german", "italian", "portuguese", "dutch", "turkish",
+]);
 
 function buildPrompt(category, nativeLanguage, learningLanguage, personalization = {}) {
   const { excludeWords = [], knownWords = [] } = personalization;
@@ -64,6 +67,22 @@ Respond with a JSON object of exactly this shape and nothing else:
 Return exactly 5 objects in the array.`;
 }
 
+export function enforceRomanization(cards, learningLanguage) {
+  if (!LATIN_SCRIPT_LANGUAGES.has((learningLanguage || "").trim().toLowerCase())) {
+    return cards;
+  }
+  let corrected = 0;
+  const normalized = cards.map((card) => {
+    if (card.romanization === "") return card;
+    corrected += 1;
+    return { ...card, romanization: "" };
+  });
+  if (corrected > 0) {
+    console.warn(`[AI] Cleared romanization from ${corrected} Latin-script card(s).`);
+  }
+  return normalized;
+}
+
 // All model I/O goes through lib/llm.js, which handles provider requests,
 // JSON parsing, schema validation, and LlmCall logging.
 // Exported for the eval suite (backend/evals), which drives this exact
@@ -75,7 +94,14 @@ export async function generateFlashcards(
   userId,
   personalization = {},
   meta = null,
-  { allowFallback = true, max429Retries = 0, spacingMs = 0 } = {}
+  {
+    allowFallback = true,
+    max429Retries = 0,
+    maxProviderRetries = 0,
+    spacingMs = 0,
+    onAttempt = null,
+    attemptReason = "initial",
+  } = {}
 ) {
   const base = {
     feature: "flashcards",
@@ -90,9 +116,12 @@ export async function generateFlashcards(
     primary: PRIMARY,
     allowFallback,
     max429Retries,
+    maxProviderRetries,
     spacingMs,
+    onAttempt,
+    attemptReason,
   });
-  return data.flashcards;
+  return enforceRomanization(data.flashcards, learningLanguage);
 }
 
 // Category query vectors never change, so successful embeddings are cached
@@ -203,6 +232,7 @@ export async function getFlashcards(req, res) {
       logLlmCall({
         feature: "flashcards",
         userId: req.user._id,
+        provider: "unknown",
         model: "(cache)",
         promptVersion: PROMPT_VERSION,
         latencyMs: Date.now() - started,

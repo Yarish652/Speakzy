@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import request from "supertest";
 import app from "../app.js";
 import LlmCall from "../models/LlmCall.js";
+import { FALLBACK, PRIMARY } from "../lib/models.js";
 
 let ipCounter = 3000;
 function freshIp() {
@@ -62,6 +63,15 @@ describe("GET /api/admin/llm-stats", () => {
     expect(res.status).toBe(403);
   });
 
+  it("rejects unsupported dashboard ranges", async () => {
+    process.env.ADMIN_EMAILS = "range@example.com";
+    const agent = await createUser("range@example.com");
+
+    const res = await agent.get("/api/admin/llm-stats?days=14").set("X-Forwarded-For", freshIp());
+
+    expect(res.status).toBe(400);
+  });
+
   it("returns aggregated stats for an admin (email match is case-insensitive)", async () => {
     process.env.ADMIN_EMAILS = "other@example.com, Admin@Example.com";
     const agent = await createUser("admin@example.com");
@@ -70,39 +80,58 @@ describe("GET /api/admin/llm-stats", () => {
     // inserts that may have landed after another file's cleanup.
     await LlmCall.deleteMany({});
     await LlmCall.create([
-      { feature: "flashcards", model: "gemini-3.5-flash-lite", latencyMs: 1000, success: true, promptTokens: 200, completionTokens: 100, promptVersion: "v1" },
-      { feature: "flashcards", model: "gemini-3.5-flash-lite", latencyMs: 2000, success: true, promptTokens: 300, completionTokens: 150, promptVersion: "v1" },
-      { feature: "flashcards", model: "google/gemma-4-31b-it:free", latencyMs: 1500, success: true, fallbackUsed: true },
-      { feature: "flashcards", model: "gemini-3.5-flash-lite", latencyMs: 800, success: false, errorType: "http_500", createdAt: new Date(Date.now() - 2000) },
-      { feature: "flashcards", model: "gemini-3.5-flash-lite", latencyMs: 900, success: false, errorType: "http_500", createdAt: new Date(Date.now() - 1000) },
-      { feature: "flashcards", model: "google/gemma-4-31b-it:free", latencyMs: 950, success: false, errorType: "http_429" },
-      { feature: "flashcards", model: "(cache)", latencyMs: 5, success: true, cacheHit: true },
+      { feature: "flashcards", provider: PRIMARY.provider, model: PRIMARY.model, latencyMs: 1000, success: true, promptTokens: 200, completionTokens: 100, promptVersion: "v1" },
+      { feature: "flashcards", provider: PRIMARY.provider, model: PRIMARY.model, latencyMs: 2000, success: true, promptTokens: 300, completionTokens: 150, promptVersion: "v1" },
+      { feature: "flashcards", provider: FALLBACK.provider, model: FALLBACK.model, latencyMs: 1500, success: true, fallbackUsed: true },
+      { feature: "flashcards", provider: PRIMARY.provider, model: PRIMARY.model, latencyMs: 800, success: false, errorType: "http_500", createdAt: new Date(Date.now() - 2000) },
+      { feature: "flashcards", provider: PRIMARY.provider, model: PRIMARY.model, latencyMs: 900, success: false, errorType: "http_500", createdAt: new Date(Date.now() - 1000) },
+      { feature: "flashcards", provider: FALLBACK.provider, model: FALLBACK.model, latencyMs: 950, success: false, errorType: "http_429" },
+      { feature: "flashcards", provider: "unknown", model: "(cache)", latencyMs: 5, success: true, cacheHit: true },
+      { feature: "grammar", model: "legacy-provider-model", latencyMs: 700, success: true },
+      { feature: "flashcards", provider: "google", model: "retired-model", latencyMs: 1200, success: true, createdAt: new Date(Date.now() - 29 * 24 * 60 * 60 * 1000) },
+      { feature: "flashcards", provider: "google", model: "retired-error-model", latencyMs: 800, success: false, errorType: "http_503", createdAt: new Date(Date.now() - 29 * 24 * 60 * 60 * 1000) },
     ]);
 
     const res = await agent.get("/api/admin/llm-stats").set("X-Forwarded-For", freshIp());
 
     expect(res.status).toBe(200);
+    expect(res.body.range.days).toBe(7);
+    expect(new Date(res.body.range.since).getTime()).toBeLessThan(Date.now() - 6 * 24 * 60 * 60 * 1000);
     expect(res.body.totals.calls).toBe(7);
     expect(res.body.totals.cacheHits).toBe(1);
     expect(res.body.totals.failures).toBe(3);
     expect(res.body.totals.fallbacks).toBe(1);
-    expect(res.body.totals.cacheHitRate).toBeCloseTo(1 / 7);
+    expect(res.body.totals.cacheHitRate).toBeCloseTo(1 / 4);
 
-    const primaryRow = res.body.byFeatureModel.find((r) => r.model === "gemini-3.5-flash-lite");
+    const primaryRow = res.body.byFeatureModel.find((r) => r.model === PRIMARY.model);
     expect(primaryRow.calls).toBe(4);
     expect(primaryRow.successRate).toBeCloseTo(0.5);
+    expect(primaryRow.status).toBe("current");
     expect(primaryRow.p50LatencyMs).toBeGreaterThanOrEqual(800);
     expect(primaryRow.p95LatencyMs).toBeLessThanOrEqual(2000);
     expect(primaryRow.promptTokens).toBe(500);
     expect(primaryRow.errorTypes).toEqual({ http_500: 2 });
+    expect(res.body.byFeatureModel.find((r) => r.model === "(cache)")).toMatchObject({
+      calls: 0,
+      successRate: null,
+      avgLatencyMs: 0,
+      status: "cache",
+      cacheHits: 1,
+    });
+    expect(res.body.byFeatureModel.some((r) => r.model === "retired-model")).toBe(false);
+    expect(res.body.recentFailures.some((failure) => failure.model === "retired-error-model")).toBe(false);
+    expect(res.body.byFeatureModel.find((r) => r.model === "legacy-provider-model")).toMatchObject({
+      provider: "unknown",
+      status: "retired",
+    });
     expect(res.body.recentFailures).toHaveLength(2);
     expect(res.body.recentFailures[0]).toMatchObject({
-      model: "google/gemma-4-31b-it:free",
+      model: FALLBACK.model,
       errorType: "http_429",
       count: 1,
     });
     const primaryFailures = res.body.recentFailures.find(
-      (failure) => failure.model === "gemini-3.5-flash-lite"
+      (failure) => failure.model === PRIMARY.model
     );
     expect(primaryFailures.errorType).toBe("http_500");
     expect(primaryFailures.count).toBe(2);
@@ -112,5 +141,17 @@ describe("GET /api/admin/llm-stats", () => {
 
     expect(res.body.daily).toHaveLength(1);
     expect(res.body.daily[0].calls).toBe(7);
+
+    const month = await agent.get("/api/admin/llm-stats?days=30").set("X-Forwarded-For", freshIp());
+    expect(month.status).toBe(200);
+    expect(month.body.range.days).toBe(30);
+    expect(month.body.byFeatureModel.find((r) => r.model === "retired-model").status).toBe("retired");
+    expect(month.body.recentFailures.some((failure) => failure.model === "retired-error-model")).toBe(true);
+    expect(month.body.currentModels.find((model) => model.role === "primary")).toMatchObject({
+      provider: PRIMARY.provider,
+      model: PRIMARY.model,
+      calls: 4,
+    });
+    expect(month.body.currentModels.find((model) => model.role === "primary").lastErrorType).toBe("http_500");
   });
 });

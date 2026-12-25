@@ -9,9 +9,6 @@ on:
       - "backend/src/lib/aiSchemas.js"
       - "backend/src/controllers/ai.controller.js"
       - "backend/src/controllers/grammar.controller.js"
-      - "backend/src/test/llm.test.js"
-      - "backend/src/test/flashcards.test.js"
-      - "backend/src/test/grammar.test.js"
       - "backend/evals/**"
       - ".github/workflows/ai-evals.yml"
   pull_request:
@@ -22,9 +19,6 @@ on:
       - "backend/src/lib/aiSchemas.js"
       - "backend/src/controllers/ai.controller.js"
       - "backend/src/controllers/grammar.controller.js"
-      - "backend/src/test/llm.test.js"
-      - "backend/src/test/flashcards.test.js"
-      - "backend/src/test/grammar.test.js"
       - "backend/evals/**"
       - ".github/workflows/ai-evals.yml"
   workflow_dispatch:

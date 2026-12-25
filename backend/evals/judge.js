@@ -25,6 +25,7 @@ const PASS_THRESHOLD = 4.0;
 const DRIFT_TOLERANCE = 0.3;
 const EVAL_SPACING_MS = 3000;
 const MAX_429_RETRIES = 2;
+const MAX_PROVIDER_RETRIES = 2;
 const JUDGE_MAX_TOKENS = 8192;
 const JUDGE_TIMEOUT_MS = 90_000;
 const writeBaseline = process.argv.includes("--write-baseline");
@@ -62,31 +63,80 @@ Return one entry per card, in the same order.`;
 }
 
 async function judgeCase(caseDef) {
-  const cards = await generateFlashcards(
-    caseDef.category,
-    caseDef.nativeLanguage,
-    caseDef.learningLanguage,
-    null,
-    { excludeWords: caseDef.excludeWords || [] },
-    null,
-    {
-      allowFallback: false,
-      max429Retries: MAX_429_RETRIES,
-      spacingMs: EVAL_SPACING_MS,
-    }
-  );
-
-  const result = await completeJSON({
-    feature: "eval",
-    ...JUDGE,
-    prompt: judgePrompt(caseDef, cards),
-    schema: scoreSchema,
-    maxTokens: JUDGE_MAX_TOKENS,
-    timeoutMs: JUDGE_TIMEOUT_MS,
-    reasoning: { effort: "low" },
-    max429Retries: MAX_429_RETRIES,
-    spacingMs: EVAL_SPACING_MS,
+  const attempts = [];
+  const onAttempt = (phase) => (event) => attempts.push({
+    ...event,
+    number: attempts.length + 1,
+    phase,
   });
+  let cards;
+  try {
+    cards = await generateFlashcards(
+      caseDef.category,
+      caseDef.nativeLanguage,
+      caseDef.learningLanguage,
+      null,
+      { excludeWords: caseDef.excludeWords || [] },
+      null,
+      {
+        allowFallback: false,
+        max429Retries: MAX_429_RETRIES,
+        maxProviderRetries: MAX_PROVIDER_RETRIES,
+        spacingMs: EVAL_SPACING_MS,
+        onAttempt: onAttempt("generation"),
+      }
+    );
+  } catch (error) {
+    error.attempts = attempts;
+    throw error;
+  }
+
+  let result;
+  try {
+    result = await completeJSON({
+      feature: "eval",
+      ...JUDGE,
+      prompt: judgePrompt(caseDef, cards),
+      schema: scoreSchema,
+      maxTokens: JUDGE_MAX_TOKENS,
+      timeoutMs: JUDGE_TIMEOUT_MS,
+      reasoning: { effort: "low" },
+      max429Retries: MAX_429_RETRIES,
+      maxProviderRetries: MAX_PROVIDER_RETRIES,
+      spacingMs: EVAL_SPACING_MS,
+      onAttempt: onAttempt("judge"),
+    });
+  } catch (error) {
+    error.attempts = attempts;
+    throw error;
+  }
+
+  const cardCounts = new Map();
+  for (const card of cards) {
+    cardCounts.set(card.targetWord, (cardCounts.get(card.targetWord) || 0) + 1);
+  }
+  const scoreCounts = new Map();
+  for (const score of result.scores) {
+    scoreCounts.set(score.targetWord, (scoreCounts.get(score.targetWord) || 0) + 1);
+  }
+  const hasExactlyOneScorePerCard =
+    result.scores.length === cards.length &&
+    [...cardCounts].every(([targetWord, count]) =>
+      count === 1 && scoreCounts.get(targetWord) === 1
+    ) &&
+    [...scoreCounts.keys()].every((targetWord) => cardCounts.has(targetWord));
+  if (!hasExactlyOneScorePerCard) {
+    const lastJudgeAttempt = attempts.findLast((item) => item.phase === "judge" && item.success);
+    if (lastJudgeAttempt) {
+      lastJudgeAttempt.failedChecks = ["score-cardinality"];
+      lastJudgeAttempt.errorType = "judge_invalid_scores";
+      lastJudgeAttempt.success = false;
+    }
+    const error = new Error("Judge response must contain exactly one score per card");
+    error.errorType = "judge_invalid_scores";
+    error.attempts = attempts;
+    throw error;
+  }
 
   const axes = ["translation", "naturalness", "level"];
   const means = Object.fromEntries(
@@ -96,7 +146,7 @@ async function judgeCase(caseDef) {
     ])
   );
   const overall = axes.reduce((sum, axis) => sum + means[axis], 0) / axes.length;
-  return { id: caseDef.id, means, overall, scores: result.scores };
+  return { id: caseDef.id, status: "PASS", means, overall, scores: result.scores, attempts };
 }
 
 function baselineFileName() {
@@ -106,15 +156,12 @@ function baselineFileName() {
 
 const results = [];
 const missingKeys = [];
+const completedCases = new Set();
 if (!process.env.GEMINI_API_KEY) missingKeys.push("GEMINI_API_KEY");
 if (!process.env.OPENROUTER_API_KEY) missingKeys.push("OPENROUTER_API_KEY");
 
 if (missingKeys.length) {
   console.error(`Missing required key(s): ${missingKeys.join(", ")}. No cases were run.`);
-  results.push({
-    id: "preflight",
-    error: `Missing required key(s): ${missingKeys.join(", ")}`,
-  });
 } else {
   console.log(
     `Tier 2 judge evals: ${judgeCases.length} case(s), generator ${PRIMARY.model}, judge ${JUDGE.model}; concurrency 1\n`
@@ -128,19 +175,33 @@ if (missingKeys.length) {
           `(translation ${result.means.translation.toFixed(1)}, naturalness ${result.means.naturalness.toFixed(1)}, level ${result.means.level.toFixed(1)})`
       );
       results.push(result);
+      completedCases.add(caseDef.id);
     } catch (error) {
-      const quotaExhausted = error.errorType === "http_429";
+      const quotaExhausted = error.errorType === "http_429" || error.errorType === "quota_exhausted";
       const message = quotaExhausted
-        ? "quota exhausted after two Retry-After retries"
+        ? "quota exhausted after bounded retries"
         : error.message;
       console.error(`  ${caseDef.id}: ${quotaExhausted ? "QUOTA EXHAUSTED" : "JUDGE FAILED"} - ${message}`);
-      results.push({ id: caseDef.id, error: message, quotaExhausted });
+      results.push({
+        id: caseDef.id,
+        status: quotaExhausted ? "QUOTA_EXHAUSTED" : "PROVIDER_ERROR",
+        error: message,
+        errorType: error.errorType || "error",
+        quotaExhausted,
+        attempts: error.attempts || [],
+      });
       if (quotaExhausted) break;
     }
   }
 }
 
-const scored = results.filter((result) => !result.error);
+for (const caseDef of judgeCases) {
+  if (!completedCases.has(caseDef.id) && !results.some((result) => result.id === caseDef.id)) {
+    results.push({ id: caseDef.id, status: "NOT_RUN", attempts: [] });
+  }
+}
+
+const scored = results.filter((result) => Number.isFinite(result.overall));
 const errored = results.filter((result) => result.error);
 const quotaExhausted = errored.some((result) => result.quotaExhausted);
 const overallMean = scored.length
@@ -148,16 +209,22 @@ const overallMean = scored.length
   : null;
 const verdictLines = [];
 let failed = errored.length > 0;
+let qualityFailed = false;
 
 if (quotaExhausted) {
-  verdictLines.push("QUOTA EXHAUSTED: provider rate limit after two Retry-After retries.");
+  verdictLines.push("QUOTA_EXHAUSTED: provider rate limit after bounded retries.");
 }
 if (errored.length && !quotaExhausted) {
-  verdictLines.push(`FAIL: ${errored.length} case(s) errored; every case must complete.`);
+  verdictLines.push(`PROVIDER_ERROR: ${errored.length} case(s) errored; every case must complete.`);
 }
 if (overallMean !== null && overallMean < PASS_THRESHOLD) {
   failed = true;
-  verdictLines.push(`FAIL: overall mean ${overallMean.toFixed(2)} is below the ${PASS_THRESHOLD} floor.`);
+  qualityFailed = true;
+  verdictLines.push(`QUALITY_FAIL: overall mean ${overallMean.toFixed(2)} is below the ${PASS_THRESHOLD} floor.`);
+}
+if (results.some((result) => result.status === "NOT_RUN")) {
+  failed = true;
+  verdictLines.push("NOT_RUN: one or more cases did not run.");
 }
 
 const baselinesDir = path.join(__dirname, "baselines");
@@ -183,8 +250,9 @@ if (!errored.length && overallMean !== null && overallMean >= PASS_THRESHOLD && 
 } else if (!errored.length && overallMean !== null) {
   if (!fs.existsSync(baselinePath)) {
     failed = true;
+    qualityFailed = true;
     verdictLines.push(
-      `FAIL: no matching baseline. Run with --write-baseline to create ${path.basename(baselinePath)}.`
+      `QUALITY_FAIL: no matching baseline. Run with --write-baseline to create ${path.basename(baselinePath)}.`
     );
   } else {
     let baseline;
@@ -192,7 +260,8 @@ if (!errored.length && overallMean !== null && overallMean >= PASS_THRESHOLD && 
       baseline = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
     } catch {
       failed = true;
-      verdictLines.push("FAIL: matching baseline is not valid JSON.");
+      qualityFailed = true;
+      verdictLines.push("QUALITY_FAIL: matching baseline is not valid JSON.");
     }
 
     if (baseline !== undefined) {
@@ -206,7 +275,8 @@ if (!errored.length && overallMean !== null && overallMean >= PASS_THRESHOLD && 
 
       if (!baselineMatches) {
         failed = true;
-        verdictLines.push("FAIL: matching baseline has invalid identity or score data.");
+        qualityFailed = true;
+        verdictLines.push("QUALITY_FAIL: matching baseline has invalid identity or score data.");
       } else {
         const drift = overallMean - baseline.overallMean;
         verdictLines.push(
@@ -214,7 +284,8 @@ if (!errored.length && overallMean !== null && overallMean >= PASS_THRESHOLD && 
         );
         if (drift < -DRIFT_TOLERANCE) {
           failed = true;
-          verdictLines.push(`FAIL: quality dropped more than ${DRIFT_TOLERANCE} below this baseline.`);
+          qualityFailed = true;
+          verdictLines.push(`QUALITY_FAIL: quality dropped more than ${DRIFT_TOLERANCE} below this baseline.`);
         }
       }
     }
@@ -230,15 +301,32 @@ const report = [
   `- Date: ${new Date().toISOString()}`,
   `- Generator: ${PRIMARY.provider}/${PRIMARY.model} | Judge: ${JUDGE.provider}/${JUDGE.model}`,
   `- Overall mean: ${overallMean === null ? "unavailable" : `${overallMean.toFixed(2)} (floor ${PASS_THRESHOLD})`}`,
-  `- Result: ${quotaExhausted ? "QUOTA EXHAUSTED" : failed ? "FAIL" : "PASS"}`,
+  `- Status: ${quotaExhausted ? "QUOTA_EXHAUSTED" : errored.length ? "PROVIDER_ERROR" : qualityFailed ? "QUALITY_FAIL" : results.some((result) => result.status === "NOT_RUN") ? "NOT_RUN" : "PASS"}`,
+  `- Completion: ${scored.length}/${judgeCases.length} cases generated and judged`,
+  `- Quality: ${overallMean === null ? "unavailable" : `${overallMean.toFixed(2)} mean (floor ${PASS_THRESHOLD})`}`,
   "",
   ...verdictLines.map((line) => `> ${line}`),
   "",
-  "| Case | Overall | Translation | Naturalness | Level | Error |",
-  "|------|---------|-------------|-------------|-------|-------|",
-  ...results.map((result) => result.error
-    ? `| ${result.id} | ${result.quotaExhausted ? "QUOTA EXHAUSTED" : "-"} | - | - | - | ${result.error} |`
-    : `| ${result.id} | ${result.overall.toFixed(2)} | ${result.means.translation.toFixed(1)} | ${result.means.naturalness.toFixed(1)} | ${result.means.level.toFixed(1)} | - |`),
+  "| Case | Status | Overall | Translation | Naturalness | Level | Error |",
+  "|------|--------|---------|-------------|-------------|-------|-------|",
+  ...results.map((result) => !Number.isFinite(result.overall)
+    ? `| ${result.id} | ${result.status || "NOT_RUN"} | - | - | - | - | ${result.error || "-"} |`
+    : `| ${result.id} | PASS | ${result.overall.toFixed(2)} | ${result.means.translation.toFixed(1)} | ${result.means.naturalness.toFixed(1)} | ${result.means.level.toFixed(1)} | - |`),
+  "",
+  "## Attempts",
+  "",
+  ...results.flatMap((result) => [
+    `### ${result.id} (${result.status || "PASS"})`,
+    "",
+    "| # | Phase | Reason | Error type | Failed checks | Latency |",
+    "|---:|-------|--------|------------|---------------|--------:|",
+    ...(result.attempts?.length
+      ? result.attempts.map((attempt) =>
+        `| ${attempt.number} | ${attempt.phase} | ${attempt.reason} | ${attempt.errorType || "-"} | ${attempt.failedChecks.join(", ") || "-"} | ${attempt.latencyMs} ms |`
+      )
+      : ["| - | - | - | - | - | - |"]),
+    "",
+  ]),
   "",
   "## Low-score comments",
   ...scored.flatMap((result) =>

@@ -7,6 +7,7 @@ const llmCallSchema = new mongoose.Schema(
   {
     feature: { type: String, required: true, index: true }, // "flashcards" | "grammar" | "eval"
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    provider: { type: String },
     model: { type: String, required: true },
     promptVersion: { type: String, default: "" },
     latencyMs: { type: Number, required: true },

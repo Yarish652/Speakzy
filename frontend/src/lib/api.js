@@ -93,8 +93,8 @@ export async function getTodayStudy() {
   return response.data;
 }
 
-export async function getLlmStats() {
-  const response = await axiosInstance.get("/admin/llm-stats");
+export async function getLlmStats(days = 7) {
+  const response = await axiosInstance.get("/admin/llm-stats", { params: { days } });
   return response.data;
 }
 
