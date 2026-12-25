@@ -1,9 +1,10 @@
 import User from "../models/User.js";
 import StudiedWord from "../models/StudiedWord.js";
 import { flashcardSetSchema } from "../lib/aiSchemas.js";
-import { completeJSON, logLlmCall } from "../lib/llm.js";
+import { completeWithFallback, logLlmCall } from "../lib/llm.js";
 import { embedText } from "../lib/embeddings.js";
 import { retrieveRelatedKnownWords, normalizeWord } from "../lib/retrieval.js";
+import { PRIMARY } from "../lib/models.js";
 
 const DAILY_LIMIT = 5;
 
@@ -22,12 +23,6 @@ const CATEGORIES = [
   "food", "travel", "family", "university", "shopping",
   "work", "numbers", "greetings", "emotions", "home",
 ];
-
-const PRIMARY_MODEL = "openai/gpt-4o-mini";
-// gemini-flash-1.5 was delisted from OpenRouter (caught by the eval suite's
-// judge run 2026-07-13 — the fallback had been silently 404ing). Verify
-// replacements against https://openrouter.ai/api/v1/models, not memory.
-const FALLBACK_MODEL = "google/gemini-2.5-flash";
 
 function buildPrompt(category, nativeLanguage, learningLanguage, personalization = {}) {
   const { excludeWords = [], knownWords = [] } = personalization;
@@ -69,11 +64,19 @@ Respond with a JSON object of exactly this shape and nothing else:
 Return exactly 5 objects in the array.`;
 }
 
-// All model I/O goes through lib/llm.js completeJSON, which handles the
-// OpenRouter call, JSON parsing, schema validation, and LlmCall logging.
+// All model I/O goes through lib/llm.js, which handles provider requests,
+// JSON parsing, schema validation, and LlmCall logging.
 // Exported for the eval suite (backend/evals), which drives this exact
 // pipeline against a golden dataset.
-export async function generateFlashcards(category, nativeLanguage, learningLanguage, userId, personalization = {}, meta = null) {
+export async function generateFlashcards(
+  category,
+  nativeLanguage,
+  learningLanguage,
+  userId,
+  personalization = {},
+  meta = null,
+  { allowFallback = true, max429Retries = 0, spacingMs = 0 } = {}
+) {
   const base = {
     feature: "flashcards",
     prompt: buildPrompt(category, nativeLanguage, learningLanguage, personalization),
@@ -82,19 +85,14 @@ export async function generateFlashcards(category, nativeLanguage, learningLangu
     userId,
     meta,
   };
-  try {
-    const data = await completeJSON({ ...base, model: PRIMARY_MODEL });
-    return data.flashcards;
-  } catch (primaryError) {
-    console.error("[AI] Primary model failed, trying fallback:", primaryError.message);
-    try {
-      const data = await completeJSON({ ...base, model: FALLBACK_MODEL, fallbackUsed: true });
-      return data.flashcards;
-    } catch (fallbackError) {
-      console.error("[AI] Fallback model also failed:", fallbackError.message);
-      throw new Error("AI generation failed on both primary and fallback models");
-    }
-  }
+  const data = await completeWithFallback({
+    ...base,
+    primary: PRIMARY,
+    allowFallback,
+    max429Retries,
+    spacingMs,
+  });
+  return data.flashcards;
 }
 
 // Category query vectors never change, so successful embeddings are cached
@@ -225,7 +223,12 @@ export async function getFlashcards(req, res) {
     res.status(200).json(result);
   } catch (error) {
     console.error("[AI] Error in getFlashcards:", error.message);
-    res.status(502).json({ message: "AI service is temporarily unavailable. Please try again shortly." });
+    const quotaExhausted = error.errorType === "quota_exhausted";
+    res.status(quotaExhausted ? 503 : 502).json({
+      message: quotaExhausted
+        ? "Free AI limit reached. Please try again later."
+        : "AI service is temporarily unavailable. Please try again shortly.",
+    });
   }
 }
 
@@ -238,7 +241,12 @@ export async function getNextFlashcards(req, res) {
     res.status(200).json(result);
   } catch (error) {
     console.error("[AI] Error in getNextFlashcards:", error.message);
-    res.status(502).json({ message: "AI service is temporarily unavailable. Please try again shortly." });
+    const quotaExhausted = error.errorType === "quota_exhausted";
+    res.status(quotaExhausted ? 503 : 502).json({
+      message: quotaExhausted
+        ? "Free AI limit reached. Please try again later."
+        : "AI service is temporarily unavailable. Please try again shortly.",
+    });
   }
 }
 

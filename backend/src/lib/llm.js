@@ -1,22 +1,21 @@
 import LlmCall from "../models/LlmCall.js";
-
-// Single choke point for every chat-completion call in the app. Going through
-// completeJSON gives each feature observability (LlmCall), prompt versioning,
-// and schema validation for free — and gives tests one seam to mock.
+import { FALLBACK, FREE_TIER_ONLY, JUDGE, PRIMARY } from "./models.js";
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const GOOGLE_GENERATE_URL =
+  "https://generativelanguage.googleapis.com/v1beta/models";
+const PROVIDER_TIMEOUT_MS = 20_000;
+let lastSpacedRequestAt = 0;
 
-// USD per million tokens. Static estimates for the dashboard — update when
-// models change. Unknown models cost 0 rather than failing the request.
-const PRICES_PER_MTOK = {
-  "openai/gpt-4o-mini": { input: 0.15, output: 0.6 },
-  "google/gemini-2.5-flash": { input: 0.3, output: 2.5 },
-};
-
-export function estimateCostUsd(model, promptTokens, completionTokens) {
-  const price = PRICES_PER_MTOK[model];
-  if (!price) return 0;
-  return (promptTokens * price.input + completionTokens * price.output) / 1e6;
+export function estimateCostUsd(provider, model, promptTokens, completionTokens) {
+  const config = [PRIMARY, FALLBACK, JUDGE].find(
+    (candidate) => candidate.provider === provider && candidate.model === model
+  );
+  if (!config?.prices) return 0;
+  return (
+    (promptTokens * config.prices.input + completionTokens * config.prices.output) /
+    1e6
+  );
 }
 
 // Fire-and-forget: observability must never block or break a user response.
@@ -29,11 +28,50 @@ export function logLlmCall(fields) {
   );
 }
 
-// Calls OpenRouter, expects a JSON response body, optionally validates it
-// against a zod schema, and records the call. Throws on any failure so the
-// caller's primary→fallback chain can retry with another model.
+function attemptError(errorType, message, retryAfterMs = null) {
+  const error = new Error(message);
+  error.errorType = errorType;
+  if (retryAfterMs !== null) error.retryAfterMs = retryAfterMs;
+  return error;
+}
+
+function retryAfterMs(response) {
+  const value = response.headers?.get?.("retry-after");
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? null : Math.max(0, date - Date.now());
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForRequestSpacing(spacingMs) {
+  if (!spacingMs) return;
+  const remaining = spacingMs - (Date.now() - lastSpacedRequestAt);
+  if (remaining > 0) await sleep(remaining);
+  lastSpacedRequestAt = Date.now();
+}
+
+function responseText(data, provider) {
+  if (provider === "google") {
+    const parts = data.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(parts)) return "";
+    return parts
+      .filter((part) => part && !part.thought)
+      .map((part) => (typeof part.text === "string" ? part.text : ""))
+      .join("");
+  }
+  return data.choices?.[0]?.message?.content;
+}
+
+// Single-provider JSON completion. Both providers share JSON parsing, schema
+// validation, usage accounting, and LlmCall logging.
 export async function completeJSON({
   feature,
+  provider,
   model,
   prompt,
   schema = null,
@@ -41,14 +79,13 @@ export async function completeJSON({
   userId = null,
   fallbackUsed = false,
   meta = null,
-  // Hard output cap. Our JSON responses are well under 2k tokens; without an
-  // explicit cap OpenRouter pre-authorizes the model's MAX output (e.g. 65k
-  // tokens) and 402s low-balance accounts. Bounding it is also basic cost
-  // hygiene: no response can ever cost more than the cap.
   maxTokens = 2048,
+  timeoutMs = PROVIDER_TIMEOUT_MS,
+  reasoning = null,
+  max429Retries = 0,
+  spacingMs = 0,
 }) {
-  const started = Date.now();
-  const log = (fields) =>
+  const log = (started, fields) =>
     logLlmCall({
       feature,
       userId,
@@ -60,69 +97,195 @@ export async function completeJSON({
       ...fields,
     });
 
+  if (provider !== "google" && provider !== "openrouter") {
+    log(Date.now(), { success: false, errorType: "not_configured" });
+    throw attemptError("not_configured", "LLM provider is not configured");
+  }
+
+  if (provider === "openrouter" && FREE_TIER_ONLY && !model.endsWith(":free")) {
+    log(Date.now(), { success: false, errorType: "paid_model_blocked" });
+    throw attemptError("paid_model_blocked", "Paid OpenRouter models are disabled");
+  }
+
+  const apiKey = provider === "google"
+    ? process.env.GEMINI_API_KEY
+    : process.env.OPENROUTER_API_KEY;
+  if (!apiKey) {
+    log(Date.now(), { success: false, errorType: "not_configured" });
+    throw attemptError("not_configured", `${provider} provider is not configured`);
+  }
+
+  const retryLimit = Math.min(2, Math.max(0, Math.floor(max429Retries)));
   let response;
+  let rawBody;
+  let started;
+  let currentLog;
+
+  for (let attempt = 0; ; attempt += 1) {
+    await waitForRequestSpacing(spacingMs);
+    started = Date.now();
+    currentLog = (fields) => log(started, fields);
+    const signal = AbortSignal.timeout(timeoutMs);
+
+    try {
+      if (provider === "google") {
+        const generationConfig = {
+          responseMimeType: "application/json",
+          maxOutputTokens: maxTokens,
+        };
+        if (model.startsWith("gemini-")) {
+          generationConfig.thinkingConfig = { thinkingLevel: "MINIMAL" };
+        }
+        response = await fetch(`${GOOGLE_GENERATE_URL}/${model}:generateContent`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig,
+          }),
+          signal,
+        });
+      } else {
+        response = await fetch(OPENROUTER_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: "user", content: prompt }],
+            max_tokens: maxTokens,
+            response_format: { type: "json_object" },
+            ...(reasoning ? { reasoning } : {}),
+          }),
+          signal,
+        });
+      }
+
+    } catch (error) {
+      const errorType =
+        signal.aborted || error.name === "TimeoutError" ? "timeout" : "network_error";
+      currentLog({ success: false, errorType });
+      throw attemptError(errorType, `${provider} request failed (${errorType})`);
+    }
+
+    if (!response.ok) {
+      const errorType = `http_${response.status}`;
+      const waitMs = response.status === 429 ? retryAfterMs(response) : null;
+      currentLog({ success: false, errorType });
+      if (response.status !== 429 || attempt >= retryLimit) {
+        throw attemptError(errorType, `${provider} request failed (${errorType})`, waitMs);
+      }
+      await sleep(waitMs ?? (spacingMs || 1000));
+      continue;
+    }
+
+    try {
+      rawBody = typeof response.text === "function"
+        ? await response.text()
+        : JSON.stringify(await response.json());
+    } catch (error) {
+      const errorType =
+        signal.aborted || error.name === "TimeoutError" ? "timeout" : "network_error";
+      currentLog({ success: false, errorType });
+      throw attemptError(errorType, `${provider} response failed (${errorType})`);
+    }
+
+    break;
+  }
+
+  if (typeof rawBody !== "string" || !rawBody.trim()) {
+    currentLog({ success: false, errorType: "empty_response" });
+    throw attemptError("empty_response", `${provider} returned an empty response`);
+  }
+
+  let data;
   try {
-    response = await fetch(OPENROUTER_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: prompt }],
-        max_tokens: maxTokens,
-        response_format: { type: "json_object" },
-        plugins: [{ id: "response-healing" }],
-      }),
-    });
-  } catch (error) {
-    log({ success: false, errorType: "network_error" });
-    throw new Error(`Network error calling ${model}: ${error.message}`);
+    data = JSON.parse(rawBody);
+  } catch {
+    currentLog({ success: false, errorType: "invalid_json" });
+    throw attemptError("invalid_json", `${provider} returned an invalid response`);
   }
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    log({ success: false, errorType: `http_${response.status}` });
-    throw new Error(`OpenRouter error from ${model}: ${response.status} ${errorText}`);
+  if (!data || typeof data !== "object") {
+    currentLog({ success: false, errorType: "empty_response" });
+    throw attemptError("empty_response", `${provider} returned an empty response`);
   }
 
-  const data = await response.json();
-  const text = data.choices?.[0]?.message?.content;
-  if (!text) {
-    log({ success: false, errorType: "empty_response" });
-    throw new Error(`Empty response body from ${model}`);
+  if (provider === "openrouter" && Object.prototype.hasOwnProperty.call(data, "error")) {
+    currentLog({ success: false, errorType: "provider_error" });
+    throw attemptError("provider_error", "OpenRouter returned a provider error");
+  }
+
+  const text = responseText(data, provider);
+  if (typeof text !== "string" || !text.trim()) {
+    currentLog({ success: false, errorType: "empty_response" });
+    throw attemptError("empty_response", `${provider} returned an empty response`);
   }
 
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch {
-    log({ success: false, errorType: "invalid_json" });
-    throw new Error(`Model ${model} returned unparseable JSON`);
+    currentLog({ success: false, errorType: "invalid_json" });
+    throw attemptError("invalid_json", `${provider} returned unparseable JSON`);
   }
 
   if (schema) {
     const validation = schema.safeParse(parsed);
     if (!validation.success) {
-      const firstIssue = validation.error.issues[0];
-      log({ success: false, errorType: "schema_invalid" });
-      throw new Error(
-        `Model ${model} returned schema-invalid output: ${firstIssue?.path?.join(".")} ${firstIssue?.message}`
-      );
+      currentLog({ success: false, errorType: "schema_invalid" });
+      throw attemptError("schema_invalid", `${provider} returned schema-invalid output`);
     }
     parsed = validation.data;
   }
 
-  const usage = data.usage || {};
-  const promptTokens = usage.prompt_tokens || 0;
-  const completionTokens = usage.completion_tokens || 0;
-  log({
+  const usage = provider === "google" ? data.usageMetadata || {} : data.usage || {};
+  const promptTokens = provider === "google"
+    ? usage.promptTokenCount || 0
+    : usage.prompt_tokens || 0;
+  const completionTokens = provider === "google"
+    ? (usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0)
+    : usage.completion_tokens || 0;
+  currentLog({
     success: true,
     promptTokens,
     completionTokens,
-    costUsd: estimateCostUsd(model, promptTokens, completionTokens),
+    costUsd: estimateCostUsd(provider, model, promptTokens, completionTokens),
   });
 
   return parsed;
+}
+
+// User-facing generation entry point for primary -> independent fallback.
+export async function completeWithFallback({
+  primary = PRIMARY,
+  fallback = FALLBACK,
+  allowFallback = true,
+  ...completion
+}) {
+  try {
+    return await completeJSON({ ...completion, ...primary });
+  } catch (primaryError) {
+    if (!allowFallback) throw primaryError;
+    try {
+      return await completeJSON({
+        ...completion,
+        ...fallback,
+        fallbackUsed: true,
+      });
+    } catch (fallbackError) {
+      if (
+        primaryError.errorType === "http_429" &&
+        fallbackError.errorType === "http_429"
+      ) {
+        throw attemptError("quota_exhausted", "Free AI request quota is exhausted");
+      }
+      throw fallbackError;
+    }
+  }
 }

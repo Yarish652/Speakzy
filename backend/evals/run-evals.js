@@ -1,12 +1,11 @@
-// Tier 1 eval runner: drives the REAL generation pipeline (same code path as
-// production: prompt build -> OpenRouter -> zod validation -> fallback chain)
+// Tier 1 eval runner: drives the REAL generation pipeline on the primary only.
 // against the golden dataset, then applies deterministic quality checks.
 //
 //   node evals/run-evals.js               # all golden cases
 //   node evals/run-evals.js --limit=3     # first N cases (cheap smoke)
 //
-// Needs OPENROUTER_API_KEY. Costs real money: ~16 calls of a few hundred
-// tokens each — on the order of a cent or two per full run.
+// Needs GEMINI_API_KEY. Requests are sequential and spaced to respect free-tier
+// limits; a provider 429 stops the run after at most two Retry-After retries.
 //
 // LLM nondeterminism policy: a case that fails its checks gets ONE fresh
 // regeneration. Passing on retry is reported as "flaky" (visible in the
@@ -30,12 +29,13 @@ const limitArg = process.argv.find((a) => a.startsWith("--limit="));
 const limit = limitArg ? parseInt(limitArg.split("=")[1], 10) : golden.length;
 const cases = golden.slice(0, limit);
 
-const CONCURRENCY = 3;
-
-if (!process.env.OPENROUTER_API_KEY) {
-  console.error("OPENROUTER_API_KEY is not set - cannot run evals.");
+if (!process.env.GEMINI_API_KEY) {
+  console.error("GEMINI_API_KEY is not set - cannot run evals.");
   process.exit(1);
 }
+
+const EVAL_SPACING_MS = 3000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function runCase(caseDef) {
   const personalization = { excludeWords: caseDef.excludeWords || [] };
@@ -46,7 +46,9 @@ async function runCase(caseDef) {
       caseDef.nativeLanguage,
       caseDef.learningLanguage,
       null,
-      personalization
+      personalization,
+      null,
+      { allowFallback: false, max429Retries: 2, spacingMs: EVAL_SPACING_MS }
     );
     const checks = runChecks(caseDef, cards);
     return { cards, checks, pass: checks.every((c) => c.pass) };
@@ -73,31 +75,41 @@ async function runCase(caseDef) {
       id: caseDef.id,
       pass: false,
       flaky: false,
-      checks: [{ name: "generation", pass: false, detail: error.message }],
+      quotaExhausted: error.errorType === "http_429",
+      checks: [{
+        name: error.errorType === "http_429" ? "quota exhausted" : "generation",
+        pass: false,
+        detail: error.errorType === "http_429" ? "provider rate limit after two retries" : error.message,
+      }],
       ms: Date.now() - started,
     };
   }
 }
 
-console.log(`Tier 1 evals: ${cases.length} case(s), prompt ${PROMPT_VERSION}, concurrency ${CONCURRENCY}\n`);
+console.log(`Tier 1 evals: ${cases.length} case(s), prompt ${PROMPT_VERSION}, concurrency 1\n`);
 
 const results = [];
-for (let i = 0; i < cases.length; i += CONCURRENCY) {
-  const chunk = cases.slice(i, i + CONCURRENCY);
-  const chunkResults = await Promise.all(chunk.map(runCase));
-  for (const r of chunkResults) {
-    const mark = r.pass ? (r.flaky ? "~ FLAKY-PASS" : "+ PASS") : "x FAIL";
-    console.log(`${mark}  ${r.id} (${r.ms} ms)`);
-    for (const c of r.checks.filter((c) => !c.pass)) {
-      console.log(`         ${c.name}: ${c.detail}`);
-    }
-    results.push(r);
+for (const caseDef of cases) {
+  const result = await runCase(caseDef);
+  const mark = result.quotaExhausted
+    ? "x QUOTA EXHAUSTED"
+    : result.pass
+      ? (result.flaky ? "~ FLAKY-PASS" : "+ PASS")
+      : "x FAIL";
+  console.log(`${mark}  ${result.id} (${result.ms} ms)`);
+  for (const check of result.checks.filter((item) => !item.pass)) {
+    console.log(`         ${check.name}: ${check.detail}`);
   }
+  results.push(result);
+  if (result.quotaExhausted) break;
+  await sleep(EVAL_SPACING_MS);
 }
 
 const passed = results.filter((r) => r.pass).length;
 const flaky = results.filter((r) => r.flaky).length;
-const failed = results.length - passed;
+const quotaExhausted = results.some((r) => r.quotaExhausted);
+const failed = results.filter((r) => !r.pass && !r.quotaExhausted).length;
+const notRun = cases.length - results.length;
 
 // Machine-readable + human-readable reports.
 const resultsDir = path.join(__dirname, "results");
@@ -113,17 +125,24 @@ const reportLines = [
   ``,
   `- Date: ${new Date().toISOString()}`,
   `- Prompt version: ${PROMPT_VERSION}`,
-  `- Result: ${passed}/${results.length} passed (${flaky} flaky, ${failed} failed)`,
+  `- Status: ${quotaExhausted ? "QUOTA EXHAUSTED" : failed > 0 ? "FAIL" : "PASS"}`,
+  `- Result: ${passed}/${results.length} processed (${flaky} flaky, ${failed} failed${quotaExhausted ? ", quota exhausted" : ""}${notRun ? `, ${notRun} not run` : ""})`,
   ``,
   `| Case | Result | Failed checks |`,
   `|------|--------|---------------|`,
   ...results.map((r) => {
-    const status = r.pass ? (r.flaky ? "FLAKY-PASS" : "PASS") : "FAIL";
+    const status = r.quotaExhausted
+      ? "QUOTA EXHAUSTED"
+      : r.pass
+        ? (r.flaky ? "FLAKY-PASS" : "PASS")
+        : "FAIL";
     const failedChecks = r.checks.filter((c) => !c.pass).map((c) => `${c.name} (${c.detail})`).join("; ") || "-";
     return `| ${r.id} | ${status} | ${failedChecks} |`;
   }),
 ];
 fs.writeFileSync(path.join(resultsDir, `tier1-${stamp}.md`), reportLines.join("\n"));
 
-console.log(`\n${passed}/${results.length} passed (${flaky} flaky). Reports in evals/results/`);
-process.exit(failed > 0 ? 1 : 0);
+console.log(
+  `\n${passed}/${results.length} passed (${flaky} flaky${quotaExhausted ? ", quota exhausted" : ""}). Reports in evals/results/`
+);
+process.exit(failed > 0 || quotaExhausted ? 1 : 0);

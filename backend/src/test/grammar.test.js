@@ -45,7 +45,21 @@ async function createOnboardedUser(email) {
 function mockExplanation(text = "The verb comes second in French declaratives.") {
   return {
     ok: true,
-    json: async () => ({
+    status: 200,
+    text: async () => JSON.stringify({
+      candidates: [{
+        content: { parts: [{ text: JSON.stringify({ explanation: text }) }] },
+      }],
+      usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 120 },
+    }),
+  };
+}
+
+function mockOpenRouterExplanation(text = "The verb comes second in French declaratives.") {
+  return {
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
       choices: [{ message: { content: JSON.stringify({ explanation: text }) } }],
       usage: { prompt_tokens: 300, completion_tokens: 120 },
     }),
@@ -59,6 +73,7 @@ describe("POST /api/ai/explain", () => {
     user = await createOnboardedUser("grammar@example.com");
     clearSentenceCorpusCache(); // corpus is re-seeded per test
     process.env.OPENROUTER_API_KEY = "test-key";
+    process.env.GEMINI_API_KEY = "test-gemini-key";
     vi.stubGlobal("fetch", vi.fn());
   });
 
@@ -94,7 +109,7 @@ describe("POST /api/ai/explain", () => {
     expect(citedIds[0]).toBe(1001); // most similar first
 
     // The retrieved examples must actually be in the prompt (grounding).
-    const promptSent = JSON.parse(fetch.mock.calls[0][1].body).messages[0].content;
+    const promptSent = JSON.parse(fetch.mock.calls[0][1].body).contents[0].parts[0].text;
     expect(promptSent).toContain("Je mange du pain.");
   });
 
@@ -133,6 +148,49 @@ describe("POST /api/ai/explain", () => {
       .send({ sentence: "Deux." });
 
     expect(res.body.remaining).toBe(8);
+  });
+
+  it("does not consume daily quota when both providers fail", async () => {
+    const before = await User.findById(user.userId).lean();
+    globalThis.fetch.mockResolvedValue({
+      ok: false,
+      status: 429,
+      text: async () => "private provider error",
+    });
+
+    const res = await user.agent
+      .post("/api/ai/explain")
+      .set("X-Forwarded-For", freshIp())
+      .send({ sentence: "Je bois de l'eau." });
+
+    const after = await User.findById(user.userId).lean();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(res.status).toBe(503);
+    expect(res.body.message).toBe(
+      "Free AI limit reached. Please try again later."
+    );
+    expect(after.explainUsage).toEqual(before.explainUsage);
+  });
+
+  it("uses the free OpenRouter fallback after a Google primary failure", async () => {
+    globalThis.fetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        text: async () => "private primary detail",
+      })
+      .mockResolvedValueOnce(mockOpenRouterExplanation());
+
+    const res = await user.agent
+      .post("/api/ai/explain")
+      .set("X-Forwarded-For", freshIp())
+      .send({ sentence: "Je bois de l'eau." });
+
+    expect(res.status).toBe(200);
+    expect(res.body.explanation).toContain("verb");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][0]).toContain("generativelanguage.googleapis.com");
+    expect(fetch.mock.calls[1][1].body).toContain("google/gemma-4-31b-it:free");
   });
 
   it("rejects oversized input (prompt-injection surface control)", async () => {

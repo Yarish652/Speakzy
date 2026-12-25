@@ -41,20 +41,21 @@ function buildReq(userId) {
 function mockSet(words) {
   return {
     ok: true,
-    json: async () => ({
-      choices: [
-        {
-          message: {
-            content: JSON.stringify({
+    status: 200,
+    text: async () => JSON.stringify({
+      candidates: [{
+        content: {
+          parts: [{
+            text: JSON.stringify({
               flashcards: words.map((targetWord) => ({
                 nativeWord: `en-${targetWord}`,
                 targetWord,
                 category: "food",
               })),
             }),
-          },
+          }],
         },
-      ],
+      }],
     }),
   };
 }
@@ -105,6 +106,7 @@ describe("personalized generation pipeline", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     process.env.OPENROUTER_API_KEY = "test-key";
+    process.env.GEMINI_API_KEY = "test-gemini-key";
     vi.stubGlobal("fetch", vi.fn());
     userId = new mongoose.Types.ObjectId().toString();
   });
@@ -126,7 +128,7 @@ describe("personalized generation pipeline", () => {
 
     await getNextFlashcards(buildReq(userId), buildRes());
 
-    const promptSent = JSON.parse(fetch.mock.calls[0][1].body).messages[0].content;
+    const promptSent = JSON.parse(fetch.mock.calls[0][1].body).contents[0].parts[0].text;
     expect(promptSent).toContain("do NOT use any of them as a targetWord");
     expect(promptSent).toContain("pain");
     expect(promptSent).toContain("eau");
@@ -152,7 +154,7 @@ describe("personalized generation pipeline", () => {
     expect(served).toContain("fromage");
 
     // The retry prompt must also exclude the words from the first attempt.
-    const retryPrompt = JSON.parse(fetch.mock.calls[1][1].body).messages[0].content;
+    const retryPrompt = JSON.parse(fetch.mock.calls[1][1].body).contents[0].parts[0].text;
     expect(retryPrompt).toContain("lait");
   });
 
@@ -177,7 +179,7 @@ describe("personalized generation pipeline", () => {
 
     await getNextFlashcards(buildReq(userId), buildRes());
 
-    const promptSent = JSON.parse(fetch.mock.calls[0][1].body).messages[0].content;
+    const promptSent = JSON.parse(fetch.mock.calls[0][1].body).contents[0].parts[0].text;
     expect(promptSent).not.toContain("ALREADY STUDIED");
     expect(promptSent).not.toContain("reuse a few of these words");
 

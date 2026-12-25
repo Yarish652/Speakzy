@@ -2,7 +2,9 @@
 
 This document explains Speakzy's AI eval suite: why LLM features need their
 own kind of testing, how the two-tier design works, and — the headline — the
-two real production bugs it caught **on its first run**. Companion to
+two real production bugs it caught **on its first run**. Historical incident
+details below describe the earlier paid-model setup; current free-tier
+configuration and behavior are summarized in section 3. Companion to
 PHASE_1_OBSERVABILITY.md and PHASE_2_RAG_PERSONALIZATION.md, same format.
 
 ---
@@ -48,10 +50,14 @@ broken for an unknown amount of time. Every "resilient" retry would have
 user caught it because the primary model rarely fails. Only something that
 exercises the **real provider** could see it.
 
-Fix: replaced with `google/gemini-2.5-flash` after checking OpenRouter's
-**live** model list (`GET https://openrouter.ai/api/v1/models`) — not
-memory, not a tutorial. (Same lesson as Phase 2's dead embedding model:
-model catalogs churn; verify against live docs.)
+The original repair replaced it with `google/gemini-2.5-flash` after checking
+OpenRouter's **live** model list (`GET https://openrouter.ai/api/v1/models`).
+That model has since also been retired. Model/provider configuration is now
+centralized: production uses direct Google Gemini primary generation and an
+independent OpenRouter free-tier fallback; the judge also uses an OpenRouter
+free-tier model. The evals disable fallback so they measure the primary rather
+than masking an outage. (Same lesson as Phase 2's dead embedding model: model
+catalogs churn; verify against live docs.)
 
 ### Bug 2: no max_tokens cap — an open-ended spend on every call
 
@@ -67,9 +73,11 @@ of headroom per call. On a low-balance account that's an outright 402; on a
 funded account it's a silent risk: any confused model could legally return a
 $0.16 essay when we needed 5 flashcards.
 
-Fix: `completeJSON` now caps every call at 2048 output tokens (our largest
-legitimate response is well under that). One line, two wins: low-balance
-accounts work, and no response can ever cost more than the cap.
+Fix: `completeJSON` now caps ordinary generation at 2048 output tokens; the
+judge has its own 8192-token cap. This bounds accidental output while leaving
+the judge enough room for scoring responses. The current default models are
+free-tier, so provider rate limits—not per-token spend—are the primary eval
+constraint.
 
 **The one-liner for interviews:** "My eval suite found a dead fallback model
 and an unbounded token spend on its first run — before any user did."
@@ -80,10 +88,10 @@ and an unbounded token spend on its first run — before any user did."
 
 ### Tier 1 — deterministic checks (cheap, run on every backend change)
 
-`npm run eval` drives the **real production pipeline** — same
-`generateFlashcards()` the app calls, same prompt builder, same schema
-validation, same fallback chain — against a 16-case golden dataset, then
-applies checks that need no LLM to grade:
+`npm run eval` drives the **real production generation code** — same
+`generateFlashcards()` call, prompt builder, and schema validation — against a
+16-case golden dataset, then applies checks that need no LLM to grade. The eval
+explicitly disables fallback so it measures primary health:
 
 | Check | Catches |
 |---|---|
@@ -109,7 +117,8 @@ block a merge, but it shouldn't be invisible either. A failing case gets ONE
 fresh regeneration; passing on retry is reported distinctly as `FLAKY-PASS`
 (visible in the report, doesn't fail the run); failing twice fails the run.
 
-**Cost:** ~16-32 calls of a few hundred tokens ≈ $0.01-0.02 per run.
+**Usage:** ~16-32 calls of a few hundred tokens on the configured primary.
+Default models are free-tier; provider quotas still apply.
 
 ### Tier 2 — LLM-as-judge (costlier, scheduled weekly + on demand)
 
@@ -120,27 +129,27 @@ things no regex can grade.
 
 Two design details that matter:
 
-1. **Cross-family judging.** The generator is GPT (gpt-4o-mini); the judge
-   is Gemini (gemini-2.5-flash). Models score their own family's output
-   higher — *self-preference bias* — so same-family judging inflates scores.
-2. **Committed baselines = prompt regression tests.** The first run for a
-   `PROMPT_VERSION` writes `evals/baselines/<version>.json` (v2 baseline:
-   **4.83/5 overall**). Every later run compares against it and **fails on a
-   drop > 0.3** (or below the absolute 4.0 floor). Change the prompt, bump
-   the version, and CI tells you whether quality moved — that's the loop
-   Phase 1's `promptVersion` field was built for.
+1. **Cross-family judging.** Historically the generator was GPT and the judge
+   Gemini. Current defaults use Gemini as generator and GLM as judge, keeping
+   the model families separate to reduce *self-preference bias*.
+2. **Comparable baselines.** Current judge baselines are keyed to
+   `PROMPT_VERSION`, generator, and judge; they are written only by an
+   explicit `--write-baseline`. The legacy `v2.json` is not compared to the
+   new judge. Later runs fail on a drift > 0.3 or below the unchanged 4.0
+   absolute floor.
 
 ### CI wiring (`.github/workflows/ai-evals.yml`)
 
 A separate workflow from the main CI — deliberately, so its path filters and
 schedule can't affect the test/build pipeline:
 
-- **Tier 1**: pushes/PRs touching `backend/**` only. Verified live: a
-  docs-only commit correctly SKIPPED it (evals only spend money when model-
-  facing code changes) while normal CI still ran.
+- **Tier 1**: only model, prompt, AI-test, and eval changes on push/PR paths;
+  feature branch push events are excluded so a PR check is not duplicated.
 - **Tier 2**: weekly schedule (Mondays) + manual `workflow_dispatch`.
-- Reports upload as artifacts; jobs skip gracefully when the
-  `OPENROUTER_API_KEY` secret is absent (e.g. on forks).
+- Both provider keys are supplied. Tier 1 requires Gemini; Tier 2 requires
+  both. Fork PRs with neither secret skip, while missing keys elsewhere fail.
+- Reports upload as artifacts. A separate daily/manual canary requires both
+  secrets and checks primary and fallback independently.
 - `LLM_LOG_DISABLED=1` in eval runs: no DB connection needed, and eval calls
   don't pollute the Phase 1 dashboard stats.
 
@@ -149,6 +158,26 @@ schedule can't affect the test/build pipeline:
 The check functions are pure and unit-tested (`evalChecks.test.js`, 9 tests,
 zero API calls) — including the script-detection logic with Japanese, Hindi,
 and accented-Latin inputs. If the checks rot, normal CI says so for free.
+
+### Current free-tier operation
+
+Production now uses direct Google `gemini-3.5-flash-lite` as primary,
+OpenRouter `google/gemma-4-31b-it:free` as fallback, and
+`z-ai/glm-5.3:free` as judge. `FREE_TIER_ONLY` defaults to true and rejects
+OpenRouter model IDs without the `:free` suffix before fetch. Google project
+billing must be disabled separately because the code cannot inspect it.
+Response healing is not sent; its free status could not be confirmed.
+
+Tier 1 uses primary-only generation, sequential calls spaced for free-tier
+limits, and at most two retries honoring `Retry-After` on HTTP 429. Quota
+exhaustion stops the run and is reported distinctly from quality failures.
+The daily/manual provider canary checks primary and fallback separately and
+fails when either API secret is missing.
+
+Judge baselines are keyed to prompt version, generator, and judge. The legacy
+`baselines/v2.json` is not compared to the current judge. A matching baseline
+is created or replaced only with `npm run eval:judge -- --write-baseline`;
+ordinary judge runs never create one.
 
 ---
 
@@ -179,9 +208,9 @@ This is the eval-suite equivalent of a fire drill — do it once per suite.
 | Drive the real pipeline | Test prompts in isolation | The unit under test is prompt + model + schema + fallback *together*; isolating the prompt tests a fiction |
 | Retry-once flakiness policy | Fail on first bad sample / retry until green | One resample separates "model had a bad roll" from "prompt is broken"; unlimited retries would mask real regressions |
 | Cross-family judge | GPT judges GPT | Self-preference bias inflates same-family scores |
-| Committed baselines | Fixed absolute threshold only | An absolute floor misses slow drift; a per-version baseline catches "v3 is worse than v2" even when both clear 4.0 |
+| Explicit, identity-keyed baselines | Fixed absolute threshold only | An absolute floor misses slow drift; a baseline keyed by prompt, generator, and judge catches drift while avoiding comparisons across different judges |
 | Golden set weighted to non-Latin scripts | Uniform language sampling | Format failures concentrate where script + romanization rules interact — test where it breaks |
-| Separate workflow file | Job inside ci.yml | Path filters + schedule stay isolated from the main pipeline; eval money is only spent when model-facing code changes |
+| Separate workflow file | Job inside ci.yml | Path filters + schedule stay isolated from the main pipeline; provider capacity is used only when model-facing code changes |
 | `LLM_LOG_DISABLED` env switch | Let evals log to LlmCall | Eval traffic would pollute product dashboards; runners also need no DB at all |
 
 ---
@@ -193,10 +222,12 @@ backend/evals/golden.json            16 cases, 13 languages, judge subset flagge
 backend/evals/lib/checks.js          pure deterministic checks (unit-tested)
 backend/evals/run-evals.js           Tier 1 runner: real pipeline + checks + reports
 backend/evals/judge.js               Tier 2 runner: cross-family judge + baselines
-backend/evals/baselines/v2.json      committed quality baseline (4.83/5)
+backend/evals/canary.js              Provider canary: primary and fallback separately
+backend/evals/baselines/v2.json      legacy baseline; not compared to current judge
 backend/evals/results/               run reports (gitignored)
 backend/src/test/evalChecks.test.js  the checks' own unit tests
-.github/workflows/ai-evals.yml       Tier 1 on backend changes, Tier 2 weekly
+.github/workflows/ai-evals.yml       AI-path Tier 1, Tier 2 weekly/manual
+.github/workflows/ai-canary.yml      Daily/manual independent provider checks
 backend/src/lib/llm.js               max_tokens cap + LLM_LOG_DISABLED (both from this phase)
 ```
 
@@ -207,8 +238,9 @@ backend/src/lib/llm.js               max_tokens cap + LLM_LOG_DISABLED (both fro
 1. `cd backend && npm run eval -- --limit=3` — three live cases pass in ~20s.
 2. Open `evals/golden.json`: point at the Japanese/Hindi/Arabic cases and the
    seeded-exclusion case ("my RAG contract is CI-tested").
-3. Open `evals/baselines/v2.json`: "quality is a number with a committed
-   baseline; a prompt change that drops it 0.3 fails CI."
+3. Run `npm run eval:judge -- --write-baseline` only when intentionally
+   establishing a baseline, then show the generated file keyed by prompt,
+   generator, and judge. The legacy `v2.json` is not compared.
 4. Tell the day-one story: dead fallback model, unbounded max_tokens.
 5. Optional flex: change the prompt to ask for 4 cards, re-run, watch it fail.
 
@@ -219,19 +251,21 @@ backend/src/lib/llm.js               max_tokens cap + LLM_LOG_DISABLED (both fro
 **"How do you test something nondeterministic?"**
 Split the properties. Structure (count, schema, script, exclusions) is
 checkable deterministically on every sample. Quality is scored by a judge
-model and compared statistically against a baseline with a drift tolerance.
+model and compared against the matching prompt/generator/judge baseline with a
+drift tolerance.
 And flakiness is *policy*, not accident: one resample, distinctly reported.
 
 **"Isn't LLM-as-judge circular?"**
 It would be if the judge graded its own family — models prefer their own
-outputs. That's why Gemini judges GPT here. It's still imperfect (judges
-have biases), which is why the deterministic tier exists and why judge
-results gate on *relative drift* rather than being trusted as absolute truth.
+outputs. Current defaults use OpenRouter GLM to judge Google Gemini output.
+It's still imperfect (judges have biases), which is why the deterministic tier
+exists and why judge results gate on *relative drift* rather than being trusted
+as absolute truth.
 
-**"Why do evals cost money on every push? Isn't that wasteful?"**
-Tier 1 is a cent or two, path-filtered to model-facing changes only —
-verified by a docs-only push that skipped it. Compare that to the cost of
-the bug it caught: a silently dead fallback model in production.
+**"Why run evals on model-facing changes?"**
+Tier 1 is path-filtered to model-facing changes only, tests the primary
+without fallback masking, and uses free-tier capacity. Its sequential spacing
+and bounded 429 retries avoid retry storms.
 
 **"What did it actually catch?"**
 Two things, first run: the delisted fallback model (404 on every would-be
@@ -246,7 +280,10 @@ and the exit code is wired into CI, proven by green runs on real pushes.
 
 ---
 
-## 9. Verification record
+## 9. Historical verification record
+
+The live results below were collected against the former model configuration;
+they are historical and do not verify the current free-tier models.
 
 - Tier 1: **16/16 PASS live, zero flaky**, across 13 languages (~$0.02/run).
 - Tier 2: judge ran clean after the model fix — **v2 baseline 4.83/5**
