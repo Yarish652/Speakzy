@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import mongoose from "mongoose";
-import { getFlashcards, getNextFlashcards, PROMPT_VERSION } from "../controllers/ai.controller.js";
+import {
+  generateFlashcards,
+  getFlashcards,
+  getNextFlashcards,
+  PROMPT_VERSION,
+} from "../controllers/ai.controller.js";
 import User from "../models/User.js";
 import LlmCall from "../models/LlmCall.js";
 
@@ -94,6 +99,38 @@ describe("flashcard controller", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["Hindi", "English", ""],
+    ["Hindi", "Spanish", ""],
+    ["English", "Hindi", "phonetic form"],
+    ["English", "Klingon", "phonetic form"],
+  ])("normalizes romanization for %s -> %s", async (nativeLanguage, learningLanguage, expected) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    globalThis.fetch.mockResolvedValueOnce(
+      mockGoogleSet({
+        nativeWord: "word",
+        targetWord: "palabra",
+        romanization: "phonetic form",
+        category: "food",
+      })
+    );
+
+    const cards = await generateFlashcards(
+      "food",
+      nativeLanguage,
+      learningLanguage,
+      null
+    );
+
+    expect(cards[0].romanization).toBe(expected);
+    if (expected === "") {
+      expect(warn).toHaveBeenCalledWith("[AI] Cleared romanization from 1 Latin-script card(s).");
+    } else {
+      expect(warn).not.toHaveBeenCalled();
+    }
   });
 
   it("serves the cached set for today without calling the API or consuming a quota slot", async () => {

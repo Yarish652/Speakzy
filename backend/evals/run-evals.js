@@ -1,15 +1,8 @@
-// Tier 1 eval runner: drives the REAL generation pipeline on the primary only.
+// Tier 1 eval runner: drives the REAL generation pipeline on the primary only
 // against the golden dataset, then applies deterministic quality checks.
 //
 //   node evals/run-evals.js               # all golden cases
 //   node evals/run-evals.js --limit=3     # first N cases (cheap smoke)
-//
-// Needs GEMINI_API_KEY. Requests are sequential and spaced to respect free-tier
-// limits; a provider 429 stops the run after at most two Retry-After retries.
-//
-// LLM nondeterminism policy: a case that fails its checks gets ONE fresh
-// regeneration. Passing on retry is reported as "flaky" (visible in the
-// report) but does not fail the run; failing twice fails the run.
 
 import "dotenv/config";
 import fs from "node:fs";
@@ -35,52 +28,94 @@ if (!process.env.GEMINI_API_KEY) {
 }
 
 const EVAL_SPACING_MS = 3000;
+const MAX_429_RETRIES = 2;
+const MAX_PROVIDER_RETRIES = 2;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isQuotaError = (errorType) =>
+  errorType === "http_429" || errorType === "quota_exhausted";
 
 async function runCase(caseDef) {
   const personalization = { excludeWords: caseDef.excludeWords || [] };
+  const attempts = [];
+  let generated = false;
+  const started = Date.now();
 
-  async function attempt() {
-    const cards = await generateFlashcards(
-      caseDef.category,
-      caseDef.nativeLanguage,
-      caseDef.learningLanguage,
-      null,
-      personalization,
-      null,
-      { allowFallback: false, max429Retries: 2, spacingMs: EVAL_SPACING_MS }
-    );
-    const checks = runChecks(caseDef, cards);
-    return { cards, checks, pass: checks.every((c) => c.pass) };
+  async function attempt(reason) {
+    const attemptStarted = Date.now();
+    const attemptCountBefore = attempts.length;
+    try {
+      const cards = await generateFlashcards(
+        caseDef.category,
+        caseDef.nativeLanguage,
+        caseDef.learningLanguage,
+        null,
+        personalization,
+        null,
+        {
+          allowFallback: false,
+          max429Retries: MAX_429_RETRIES,
+          maxProviderRetries: MAX_PROVIDER_RETRIES,
+          spacingMs: EVAL_SPACING_MS,
+          attemptReason: reason,
+          onAttempt: (event) => attempts.push({
+            ...event,
+            number: attempts.length + 1,
+          }),
+        }
+      );
+      generated = true;
+      const checks = runChecks(caseDef, cards);
+      const failedChecks = checks.filter((check) => !check.pass);
+      const lastSuccessfulAttempt = attempts.findLast((item) => item.success);
+      if (lastSuccessfulAttempt) {
+        lastSuccessfulAttempt.failedChecks = failedChecks.map((check) => ({
+          name: check.name,
+          detail: check.detail,
+        }));
+      }
+      return { cards, checks, pass: failedChecks.length === 0 };
+    } catch (error) {
+      if (attempts.length === attemptCountBefore) {
+        attempts.push({
+          number: attempts.length + 1,
+          reason,
+          errorType: error.errorType || "error",
+          failedChecks: [],
+          latencyMs: Date.now() - attemptStarted,
+          success: false,
+        });
+      }
+      throw error;
+    }
   }
 
-  const started = Date.now();
   try {
-    let result = await attempt();
-    let flaky = false;
-    if (!result.pass) {
-      const failed = result.checks.filter((c) => !c.pass).map((c) => c.name);
-      console.log(`  ~ ${caseDef.id}: failed [${failed.join(", ")}], retrying once...`);
-      const retry = await attempt();
-      if (retry.pass) {
-        result = retry;
-        flaky = true;
-      } else {
-        result = retry; // report the retry's failures
-      }
+    let result = await attempt("initial");
+    if (result.pass) {
+      return { id: caseDef.id, status: "PASS", generated, pass: true, attempts, ms: Date.now() - started };
     }
-    return { id: caseDef.id, ...result, flaky, ms: Date.now() - started };
-  } catch (error) {
+
+    console.log(`  ~ ${caseDef.id}: quality checks failed, regenerating once...`);
+    result = await attempt("quality retry");
     return {
       id: caseDef.id,
+      status: result.pass ? "FLAKY_PASS" : "QUALITY_FAIL",
+      generated,
+      pass: result.pass,
+      checks: result.checks,
+      failedChecks: result.checks.filter((check) => !check.pass).map((check) => check.name),
+      attempts,
+      ms: Date.now() - started,
+    };
+  } catch (error) {
+    const quotaExhausted = isQuotaError(error.errorType);
+    return {
+      id: caseDef.id,
+      status: quotaExhausted ? "QUOTA_EXHAUSTED" : "PROVIDER_ERROR",
+      generated,
       pass: false,
-      flaky: false,
-      quotaExhausted: error.errorType === "http_429",
-      checks: [{
-        name: error.errorType === "http_429" ? "quota exhausted" : "generation",
-        pass: false,
-        detail: error.errorType === "http_429" ? "provider rate limit after two retries" : error.message,
-      }],
+      errorType: error.errorType || "error",
+      attempts,
       ms: Date.now() - started,
     };
   }
@@ -91,25 +126,43 @@ console.log(`Tier 1 evals: ${cases.length} case(s), prompt ${PROMPT_VERSION}, co
 const results = [];
 for (const caseDef of cases) {
   const result = await runCase(caseDef);
-  const mark = result.quotaExhausted
-    ? "x QUOTA EXHAUSTED"
-    : result.pass
-      ? (result.flaky ? "~ FLAKY-PASS" : "+ PASS")
-      : "x FAIL";
-  console.log(`${mark}  ${result.id} (${result.ms} ms)`);
-  for (const check of result.checks.filter((item) => !item.pass)) {
+  console.log(`${result.status}  ${result.id} (${result.ms} ms)`);
+  for (const check of (result.checks || []).filter((item) => !item.pass)) {
     console.log(`         ${check.name}: ${check.detail}`);
   }
   results.push(result);
-  if (result.quotaExhausted) break;
+  if (result.status === "QUOTA_EXHAUSTED") break;
   await sleep(EVAL_SPACING_MS);
 }
 
-const passed = results.filter((r) => r.pass).length;
-const flaky = results.filter((r) => r.flaky).length;
-const quotaExhausted = results.some((r) => r.quotaExhausted);
-const failed = results.filter((r) => !r.pass && !r.quotaExhausted).length;
-const notRun = cases.length - results.length;
+for (const caseDef of cases.slice(results.length)) {
+  results.push({
+    id: caseDef.id,
+    status: "NOT_RUN",
+    generated: false,
+    pass: false,
+    attempts: [],
+    ms: 0,
+  });
+}
+
+const generatedCount = results.filter((result) => result.generated).length;
+const passedCount = results.filter((result) =>
+  result.status === "PASS" || result.status === "FLAKY_PASS"
+).length;
+const quotaExhausted = results.some((result) => result.status === "QUOTA_EXHAUSTED");
+const unresolved = results.some((result) =>
+  !["PASS", "FLAKY_PASS"].includes(result.status)
+);
+const reportStatus = quotaExhausted
+  ? "QUOTA_EXHAUSTED"
+  : results.some((result) => result.status === "QUALITY_FAIL")
+    ? "QUALITY_FAIL"
+    : results.some((result) => result.status === "PROVIDER_ERROR")
+      ? "PROVIDER_ERROR"
+      : results.some((result) => result.status === "NOT_RUN")
+        ? "NOT_RUN"
+        : "PASS";
 
 // Machine-readable + human-readable reports.
 const resultsDir = path.join(__dirname, "results");
@@ -125,24 +178,35 @@ const reportLines = [
   ``,
   `- Date: ${new Date().toISOString()}`,
   `- Prompt version: ${PROMPT_VERSION}`,
-  `- Status: ${quotaExhausted ? "QUOTA EXHAUSTED" : failed > 0 ? "FAIL" : "PASS"}`,
-  `- Result: ${passed}/${results.length} processed (${flaky} flaky, ${failed} failed${quotaExhausted ? ", quota exhausted" : ""}${notRun ? `, ${notRun} not run` : ""})`,
+  `- Status: ${reportStatus}`,
+  `- Completion: ${generatedCount}/${cases.length} cases generated`,
+  `- Quality: ${passedCount}/${generatedCount} cases passed`,
   ``,
-  `| Case | Result | Failed checks |`,
-  `|------|--------|---------------|`,
-  ...results.map((r) => {
-    const status = r.quotaExhausted
-      ? "QUOTA EXHAUSTED"
-      : r.pass
-        ? (r.flaky ? "FLAKY-PASS" : "PASS")
-        : "FAIL";
-    const failedChecks = r.checks.filter((c) => !c.pass).map((c) => `${c.name} (${c.detail})`).join("; ") || "-";
-    return `| ${r.id} | ${status} | ${failedChecks} |`;
-  }),
+  `| Case | Status | Error type |`,
+  `|------|--------|------------|`,
+  ...results.map((result) => `| ${result.id} | ${result.status} | ${result.errorType || "-"} |`),
+  ``,
+  `## Attempts`,
+  ``,
+  ...results.flatMap((result) => [
+    `### ${result.id} (${result.status})`,
+    ``,
+    `| # | Reason | Error type | Failed checks | Latency |`,
+    `|---:|--------|------------|---------------|--------:|`,
+    ...(result.attempts.length
+      ? result.attempts.map((item) =>
+        `| ${item.number} | ${item.reason} | ${item.errorType || "-"} | ${
+          item.failedChecks.map((check) => typeof check === "string" ? check : `${check.name} (${check.detail})`).join("; ") || "-"
+        } | ${item.latencyMs} ms |`
+      )
+      : ["| - | - | - | - | - |"]),
+    ``,
+  ]),
 ];
 fs.writeFileSync(path.join(resultsDir, `tier1-${stamp}.md`), reportLines.join("\n"));
 
 console.log(
-  `\n${passed}/${results.length} passed (${flaky} flaky${quotaExhausted ? ", quota exhausted" : ""}). Reports in evals/results/`
+  `\nCompletion ${generatedCount}/${cases.length}; quality ${passedCount}/${generatedCount}. ` +
+    `Status ${reportStatus}. Reports in evals/results/`
 );
-process.exit(failed > 0 || quotaExhausted ? 1 : 0);
+process.exit(unresolved ? 1 : 0);

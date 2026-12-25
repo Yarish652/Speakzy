@@ -26,6 +26,7 @@ const checks = [
 let failed = false;
 
 for (const check of checks) {
+  const started = Date.now();
   try {
     await completeJSON({
       feature: "canary",
@@ -34,10 +35,13 @@ for (const check of checks) {
       schema: resultSchema,
       maxTokens: 64,
     });
-    console.log(`PASS ${check.name}: ${check.config.provider}/${check.config.model}`);
+    console.log(`PASS ${check.name}: ${check.config.provider}/${check.config.model} (${Date.now() - started} ms)`);
   } catch (error) {
     failed = true;
-    console.error(`FAIL ${check.name}: ${check.config.provider}/${check.config.model} (${error.errorType || "error"})`);
+    console.error(
+      `FAIL ${check.name}: ${check.config.provider}/${check.config.model} ` +
+        `(${error.errorType || "error"}, ${Date.now() - started} ms)`
+    );
   }
 }
 

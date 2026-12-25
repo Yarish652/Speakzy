@@ -201,7 +201,7 @@ CI runs the full backend suite against a real MongoDB service container and buil
 
 ### AI evals
 
-The LLM pipeline has its own regression suite ([`backend/evals/`](backend/evals/)) that drives the real generation code against a 16-case golden dataset spanning 8 non-Latin scripts:
+The LLM pipeline has its own regression suite ([`backend/evals/`](backend/evals/)) that drives the real generation code against a 16-case golden dataset spanning non-Latin scripts:
 
 ```bash
 cd backend
@@ -211,7 +211,7 @@ npm run eval:judge    # Tier 2: LLM-as-judge quality scoring with baselines
                       # keyed by prompt, generator, and judge
 ```
 
-The generator is direct Google Gemini and the judge is OpenRouter GLM, from different model families to reduce self-preference bias. Tier 1 disables fallback to measure the primary honestly; calls run sequentially with spacing and bounded `Retry-After` handling. Judge runs require an explicitly created matching baseline (`npm run eval:judge -- --write-baseline`); the legacy `v2.json` is not compared to the new judge. On HTTP 429, evals stop with a quota-exhausted report and a non-zero exit. These live scripts are not part of the regular backend tests. Tier 1 runs in CI only when AI implementation, prompts, tests, or evals change; Tier 2 runs weekly and manually. Both provider keys are required where the workflow runs. A daily/manual canary checks primary and fallback independently. See [`.github/workflows/ai-evals.yml`](.github/workflows/ai-evals.yml) and [`.github/workflows/ai-canary.yml`](.github/workflows/ai-canary.yml).
+The generator is direct Google Gemini and the judge is OpenRouter GLM, from different model families to reduce self-preference bias. Tier 1 disables fallback to measure the primary honestly; calls run sequentially with spacing, bounded 429 `Retry-After` handling, and up to two retries for temporary provider failures. Reports distinguish `PASS`, `FLAKY_PASS` (quality failed then passed on regeneration), `QUALITY_FAIL`, `PROVIDER_ERROR`, `QUOTA_EXHAUSTED`, and `NOT_RUN`, and separate completion from quality. Judge runs apply the same provider retries and require exactly one score per generated card. They also require an explicitly created matching baseline (`npm run eval:judge -- --write-baseline`); the legacy `v2.json` is not compared to the new judge. Unresolved cases exit non-zero. These live scripts are not part of the regular backend tests. Tier 1 runs in CI for AI implementation/prompt/eval changes (not test-only changes); Tier 2 runs weekly and manually. Both provider keys are required where the workflow runs. A daily/manual canary checks primary and fallback independently and prints each provider's latency. See [`.github/workflows/ai-evals.yml`](.github/workflows/ai-evals.yml) and [`.github/workflows/ai-canary.yml`](.github/workflows/ai-canary.yml).
 
 ---
 
@@ -259,7 +259,7 @@ All protected routes require the JWT cookie set at login.
 ### Admin - `/api/admin`
 | Method | Endpoint     | Description |
 |--------|--------------|-------------|
-| GET    | `/llm-stats` | LLM observability: latency percentiles, cache-hit/fallback rates, est. cost (gated by `ADMIN_EMAILS`) |
+| GET    | `/llm-stats?days=1\|7\|30\|90` | LLM observability for the selected range: current and retired models, latency percentiles, cache-hit/fallback rates, estimated cost (gated by `ADMIN_EMAILS`; defaults to 7 days) |
 
 ---
 
@@ -272,7 +272,7 @@ These are the decisions I'd want a reviewer to notice:
 - **Resilient AI feature.** The flashcard endpoint validates LLM output against a Zod schema, falls back to a second LLM provider on failure, caps usage per user per day, and caches generated sets in the database - turning a potentially expensive, flaky call into a fast, bounded one.
 - **Bounded queries.** Recommendation results are paginated server-side (`page`/`limit`, capped) so the endpoint never returns the entire users collection as the app grows.
 - **Idempotent study tracking.** Study events upsert into a uniquely-indexed collection (one doc per user/language/word), so repeat reveals increment counters instead of duplicating rows - and double-fired client events are harmless.
-- **LLM observability.** Every model call (including cache hits and fallbacks) is logged fire-and-forget to a TTL'd `LlmCall` collection with latency, token usage, estimated cost, and prompt version - surfaced in an admin dashboard (`/admin`) with p50/p95 latency, cache-hit rate, and daily spend. Logging failures never break user responses.
+- **LLM observability.** Every model call (including cache hits and fallbacks) is logged fire-and-forget to a TTL'd `LlmCall` collection with provider, latency, token usage, estimated cost, and prompt version - surfaced in an admin dashboard (`/admin`) with selectable 24-hour/7/30/90-day ranges, current setup health, and retired models separated from the active setup. Cache rows are excluded from model latency and success metrics. Eval and health-check calls are not included. Logging failures never break user responses.
 - **Pragmatic vector search.** Retrieval runs behind a two-driver interface: brute-force cosine in Node for a user's own words (hundreds of vectors - an index would be overkill, and it runs identically in CI), with an Atlas `$vectorSearch` driver for corpora that outgrow it. The generation pipeline never trusts the model to respect its exclusion list - a server-side post-filter enforces it.
 
 An [AI Roadmap](docs/AI_ROADMAP.md) documents the next phases: RAG-personalized generation, a grammar tutor with citations, LLM observability, and a CI eval suite - each with a mandatory verification gate.

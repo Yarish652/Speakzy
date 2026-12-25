@@ -83,10 +83,14 @@ export async function completeJSON({
   timeoutMs = PROVIDER_TIMEOUT_MS,
   reasoning = null,
   max429Retries = 0,
+  maxProviderRetries = 0,
   spacingMs = 0,
+  onAttempt = null,
+  attemptReason = "initial",
 }) {
   const log = (started, fields) =>
     logLlmCall({
+      provider: provider || "unknown",
       feature,
       userId,
       model,
@@ -115,7 +119,10 @@ export async function completeJSON({
     throw attemptError("not_configured", `${provider} provider is not configured`);
   }
 
-  const retryLimit = Math.min(2, Math.max(0, Math.floor(max429Retries)));
+  const retry429Limit = Math.min(2, Math.max(0, Math.floor(max429Retries)));
+  const providerRetryLimit = Math.min(2, Math.max(0, Math.floor(maxProviderRetries)));
+  let retry429Count = 0;
+  let providerRetryCount = 0;
   let response;
   let rawBody;
   let started;
@@ -124,7 +131,17 @@ export async function completeJSON({
   for (let attempt = 0; ; attempt += 1) {
     await waitForRequestSpacing(spacingMs);
     started = Date.now();
-    currentLog = (fields) => log(started, fields);
+    currentLog = (fields) => {
+      log(started, fields);
+      onAttempt?.({
+        number: attempt + 1,
+        reason: attempt === 0 ? attemptReason : "provider retry",
+        errorType: fields.errorType || "",
+        failedChecks: [],
+        latencyMs: Date.now() - started,
+        success: fields.success,
+      });
+    };
     const signal = AbortSignal.timeout(timeoutMs);
 
     try {
@@ -170,18 +187,32 @@ export async function completeJSON({
       const errorType =
         signal.aborted || error.name === "TimeoutError" ? "timeout" : "network_error";
       currentLog({ success: false, errorType });
+      if (providerRetryCount < providerRetryLimit) {
+        const retryNumber = providerRetryCount++;
+        await sleep([5000, 15000][retryNumber] + Math.random() * 1000);
+        continue;
+      }
       throw attemptError(errorType, `${provider} request failed (${errorType})`);
     }
 
     if (!response.ok) {
       const errorType = `http_${response.status}`;
-      const waitMs = response.status === 429 ? retryAfterMs(response) : null;
+      const waitMs = retryAfterMs(response);
       currentLog({ success: false, errorType });
-      if (response.status !== 429 || attempt >= retryLimit) {
-        throw attemptError(errorType, `${provider} request failed (${errorType})`, waitMs);
+      if (response.status === 429 && retry429Count < retry429Limit) {
+        retry429Count += 1;
+        await sleep(waitMs ?? (spacingMs || 1000));
+        continue;
       }
-      await sleep(waitMs ?? (spacingMs || 1000));
-      continue;
+      if (
+        [500, 502, 503, 504].includes(response.status) &&
+        providerRetryCount < providerRetryLimit
+      ) {
+        const retryNumber = providerRetryCount++;
+        await sleep(waitMs ?? ([5000, 15000][retryNumber] + Math.random() * 1000));
+        continue;
+      }
+      throw attemptError(errorType, `${provider} request failed (${errorType})`, waitMs);
     }
 
     try {
@@ -192,6 +223,11 @@ export async function completeJSON({
       const errorType =
         signal.aborted || error.name === "TimeoutError" ? "timeout" : "network_error";
       currentLog({ success: false, errorType });
+      if (providerRetryCount < providerRetryLimit) {
+        const retryNumber = providerRetryCount++;
+        await sleep([5000, 15000][retryNumber] + Math.random() * 1000);
+        continue;
+      }
       throw attemptError(errorType, `${provider} response failed (${errorType})`);
     }
 

@@ -113,9 +113,21 @@ case with a seeded exclusion list. Non-Latin scripts are where format
 instructions fail most, so more than half the dataset lives there.
 
 **Flakiness policy:** LLMs are nondeterministic — one bad sample shouldn't
-block a merge, but it shouldn't be invisible either. A failing case gets ONE
-fresh regeneration; passing on retry is reported distinctly as `FLAKY-PASS`
-(visible in the report, doesn't fail the run); failing twice fails the run.
+block a merge, but it shouldn't be invisible either. A case is `FLAKY_PASS`
+only when it fails a quality check and then passes on one fresh regeneration.
+A successful generation after a temporary provider retry is `PASS`, with each
+provider attempt listed in the report. Evals retry HTTP 500/502/503/504,
+timeouts, and network errors at most twice, with approximately 5-second and
+15-second jittered backoffs; `Retry-After` is honored when supplied. The
+existing bounded 429 policy remains separate. User-facing requests do not use
+these temporary-error retries and go straight to fallback.
+
+Every report records each attempt's sequence number, reason (`initial`,
+`provider retry`, or `quality retry`), error type, failed checks, and latency.
+Case status is one of `PASS`, `FLAKY_PASS`, `QUALITY_FAIL`, `PROVIDER_ERROR`,
+`QUOTA_EXHAUSTED`, or `NOT_RUN`. Completion (cases generated / total) is
+reported separately from quality (cases passed / cases generated); every
+unresolved case keeps the run non-zero.
 
 **Usage:** ~16-32 calls of a few hundred tokens on the configured primary.
 Default models are free-tier; provider quotas still apply.
@@ -143,7 +155,7 @@ Two design details that matter:
 A separate workflow from the main CI — deliberately, so its path filters and
 schedule can't affect the test/build pipeline:
 
-- **Tier 1**: only model, prompt, AI-test, and eval changes on push/PR paths;
+- **Tier 1**: only model, prompt, and eval implementation/data changes on push/PR paths (test-only changes are covered by regular CI);
   feature branch push events are excluded so a PR check is not duplicated.
 - **Tier 2**: weekly schedule (Mondays) + manual `workflow_dispatch`.
 - Both provider keys are supplied. Tier 1 requires Gemini; Tier 2 requires
@@ -169,8 +181,13 @@ billing must be disabled separately because the code cannot inspect it.
 Response healing is not sent; its free status could not be confirmed.
 
 Tier 1 uses primary-only generation, sequential calls spaced for free-tier
-limits, and at most two retries honoring `Retry-After` on HTTP 429. Quota
-exhaustion stops the run and is reported distinctly from quality failures.
+limits, at most two retries honoring `Retry-After` on HTTP 429, and up to two
+retries for temporary provider failures. Temporary retry delays are about 5
+and 15 seconds with jitter. Quota exhaustion stops the run and is reported
+distinctly from provider and quality failures. Tier 2 applies the same bounded
+temporary-error retries to both generation and judging. Judge responses must
+score exactly one time each generated card. The canary remains a direct
+provider health check and reports latency per provider.
 The daily/manual provider canary checks primary and fallback separately and
 fails when either API secret is missing.
 
