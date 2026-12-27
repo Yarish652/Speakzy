@@ -5,7 +5,7 @@ import { beforeAll, afterAll, afterEach } from "vitest";
 // .env into tests. Blank out the embeddings key so no test can ever hit the
 // real embeddings API — tests that need vectors mock lib/embeddings.js.
 process.env.GEMINI_API_KEY = "";
-
+process.env.JWT_SECRET_KEY = "speakzy-test-only-secret";
 const TEST_MONGO_URI =
   process.env.MONGO_URI || "mongodb://127.0.0.1:27017/speakzy_test";
 
