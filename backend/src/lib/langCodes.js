@@ -21,6 +21,12 @@ const LANG_CODES = {
   turkish: "tur",
 };
 
+export const EXAMPLE_SENTENCE_PAIRS = Object.freeze({
+  english: "eng-hin",
+  french: "fra-eng",
+  german: "deu-eng",
+});
+
 export function langCode(languageName) {
   return LANG_CODES[(languageName || "").toLowerCase().trim()] || null;
 }

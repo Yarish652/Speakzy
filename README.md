@@ -281,14 +281,37 @@ An [AI Roadmap](docs/AI_ROADMAP.md) documents the next phases: RAG-personalized 
 
 ## Grammar corpus (Tatoeba)
 
-The grammar tutor retrieves from a corpus of Tatoeba sentence pairs. To ingest a language pair (needs `MONGO_URI` + `GEMINI_API_KEY`):
+The sentence corpus contains beginner examples with embeddings. The loader
+supports German learners using English (`deu-eng`), English learners using
+Hindi (`eng-hin`), and the existing French/English pair (`fra-eng`). Preview
+the downloaded, filtered corpus without MongoDB or a Gemini key:
 
 ```bash
 cd backend
-node scripts/ingest-tatoeba.js --target=fra --native=eng --limit=1000
+node scripts/ingest-tatoeba.js --target=deu --native=eng --dry-run
+node scripts/ingest-tatoeba.js --target=eng --native=hin --dry-run
 ```
 
-The script downloads a Tatoeba-derived pair file, filters to beginner-length sentences, embeds them (rate-limit-paced for the free tier), and upserts idempotently - re-run any time to grow the corpus. In production, create an Atlas vector index named `grammarsentence_embedding` (path `embedding`, 768 dims, cosine, filter field `pair`) and set `VECTOR_DRIVER=atlas`.
+To load sentences, set `MONGO_URI` and `GEMINI_API_KEY` in `backend/.env`,
+then run the corresponding command without `--dry-run`:
+
+```bash
+node scripts/ingest-tatoeba.js --target=deu --native=eng --limit=800 --max-embeds=800
+node scripts/ingest-tatoeba.js --target=eng --native=hin --limit=800 --max-embeds=800
+node scripts/ingest-tatoeba.js --target=fra --native=eng --limit=800 --max-embeds=800
+```
+
+Both `--limit` and `--max-embeds` default to 800. The loader filters and
+deduplicates the complete file before selecting sentences evenly across it.
+It embeds in batches of 100 with a 65-second pause between batches, and skips
+sentences that already have embeddings. The free embedding allowance is about
+100 texts per minute and 1,000 per day, shared with the live app; `--max-embeds`
+caps the number of new texts embedded by one run. If rate limiting continues
+after a retry, the loader stops and reports the saved count. Run the same
+command again after the quota resets to resume; existing sentences are never
+deleted. In production, create an Atlas vector index named
+`grammarsentence_embedding` (path `embedding`, 768 dims, cosine, filter field
+`pair`) and set `VECTOR_DRIVER=atlas`.
 
 **Attribution:** example sentences are from [Tatoeba](https://tatoeba.org) contributors, licensed [CC-BY 2.0 FR](https://creativecommons.org/licenses/by/2.0/fr/), via the pair files at [manythings.org/anki](https://www.manythings.org/anki/). Attribution is also shown in the app wherever sentences appear.
 

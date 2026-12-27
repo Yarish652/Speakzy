@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import StudiedWord from "../models/StudiedWord.js";
 import GrammarSentence from "../models/GrammarSentence.js";
+import { EXAMPLE_SENTENCE_PAIRS } from "./langCodes.js";
 
 // Retrieval interface for the RAG pipeline, with two interchangeable drivers:
 //
@@ -153,4 +154,11 @@ export async function retrieveSimilarSentences({ pair, queryVector, k = 5 }) {
     console.error("[RAG] Sentence retrieval failed, continuing without citations:", error.message);
     return [];
   }
+}
+
+export async function findExampleSentences({ learningLanguage, queryVector, k = 5 }) {
+  const language = learningLanguage?.toLowerCase().trim();
+  const pair = EXAMPLE_SENTENCE_PAIRS[language];
+  if (!pair) return [];
+  return retrieveSimilarSentences({ pair, queryVector, k });
 }
