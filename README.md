@@ -46,6 +46,7 @@ Speakzy pairs people who want to learn each other's languages. You pick your nat
 - **RAG-personalized generation** - new flashcard sets are grounded in your study history: words you've already studied are excluded (prompt rule + server-side post-filter with one replacement retry), and words you know that are semantically related to the day's theme are retrieved by vector similarity and woven into example sentences (comprehensible input). Degrades gracefully on cold start or when embeddings are unconfigured.
 - **Spaced-repetition review deck (Leitner system)** - studied words come back for revision at growing intervals (1/2/4/7/14 days); right answers push a word up a box, wrong answers reset it to tomorrow. Cards replay from stored snapshots - the review loop makes zero LLM calls.
 - **Grammar tutor with citations** - tap "Why is this sentence built this way?" on any flashcard example and get a beginner-level grammar explanation grounded in real Tatoeba sentences retrieved by vector similarity, each cited with a link to the source. Free-text follow-up questions are length-capped and instruction-fenced; 10 explanations/day per user.
+- **Gemini-powered AI tutor** - protected multi-turn chat at `POST /api/ai/tutor`, with bounded conversation history, tool execution, token usage, and per-step traces. The `lookup_examples` and `get_past_mistakes` tools currently use placeholder data; example lookup is not connected to a retrieval corpus. See the [tutor agent documentation](backend/src/agent/README.md).
 - **Theming** with a daisyUI theme selector, and a responsive layout that stacks cleanly on mobile.
 
 **Where this is heading:** retrieval-augmented personalized flashcards, a citation-backed grammar tutor, LLM observability, and a CI eval suite - see the [AI Roadmap](docs/AI_ROADMAP.md).
@@ -118,7 +119,8 @@ cd ../frontend && npm install
 
 ### 2. Configure environment variables
 
-Create `backend/.env`:
+Copy [`backend/.env.example`](backend/.env.example) to `backend/.env` and replace
+the placeholders. The following shows the main settings:
 
 ```env
 PORT=5001
@@ -131,8 +133,10 @@ STREAM_API_SECRET=your_stream_api_secret
 OPENROUTER_API_KEY=your_openrouter_api_key
 # optional: comma-separated emails allowed to view /admin LLM stats
 ADMIN_EMAILS=you@example.com
-# Google AI Studio key for Gemini primary and embeddings/RAG
+# Google AI Studio key for Gemini generation, embeddings/RAG, and the tutor
 GEMINI_API_KEY=your_gemini_api_key
+# optional tutor model override (defaults to gemini-2.5-flash)
+GEMINI_MODEL=gemini-2.5-flash
 # defaults to true; blocks paid OpenRouter model IDs
 FREE_TIER_ONLY=true
 # optional model ID overrides; leave unset to use backend/src/lib/models.js defaults
@@ -189,7 +193,7 @@ cd frontend && npm run dev
 
 ## Testing
 
-The backend has an integration test suite (Vitest + Supertest) covering auth, friend requests, study tracking, and the flashcard controller - including regression tests for a password-hash leak and NoSQL-injection attempts.
+The backend has an integration test suite (Vitest + Supertest) covering auth, friend requests, study tracking, and the flashcard controller - including regression tests for a password-hash leak and NoSQL-injection attempts. The provider-independent tutor orchestration, Gemini adapter, request schema, and controller also have focused tests.
 
 ```bash
 cd backend
@@ -255,6 +259,7 @@ All protected routes require the JWT cookie set at login.
 | GET    | `/review`           | Due revision cards (Leitner scheduling, LLM-free) |
 | POST   | `/review`           | Submit a review result (moves the word between boxes) |
 | POST   | `/explain`          | Grammar explanation with Tatoeba citations (daily quota) |
+| POST   | `/tutor`             | Gemini tutor turn with optional conversation history (JWT required) |
 
 ### Admin - `/api/admin`
 | Method | Endpoint     | Description |

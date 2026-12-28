@@ -101,6 +101,7 @@ function normalizeToolCalls(toolCalls, modelCalls, usedIds) {
         !Array.isArray(modelCall.args)
           ? modelCall.args
           : null,
+      providerMetadata: modelCall.providerMetadata,
     };
   });
 }

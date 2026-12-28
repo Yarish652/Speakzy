@@ -46,6 +46,41 @@ export const explainRequestSchema = z.object({
   question: z.string().trim().max(200).optional().default(""),
 });
 
+const tutorToolCallSchema = z.object({
+  id: z.string().min(1).max(200),
+  name: z.string().min(1).max(100),
+  args: z.record(z.string(), z.unknown()).nullable().optional(),
+  providerMetadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+const tutorHistoryMessageSchema = z.discriminatedUnion("role", [
+  z.object({
+    role: z.literal("user"),
+    content: z.string().max(4000),
+  }),
+  z.object({
+    role: z.literal("assistant"),
+    content: z.string().max(4000).optional(),
+    toolCalls: z.array(tutorToolCallSchema).max(5).optional(),
+  }).refine(
+    ({ content, toolCalls }) =>
+      Boolean(content?.trim()) || (toolCalls?.length ?? 0) > 0,
+    { message: "Assistant history requires text or a tool call" }
+  ),
+  z.object({
+    role: z.literal("tool"),
+    toolCallId: z.string().min(1).max(200),
+    name: z.string().min(1).max(100),
+    content: z.unknown(),
+  }),
+]);
+
+// Bound client-supplied context while retaining Gemini function-call metadata.
+export const tutorRequestSchema = z.object({
+  message: z.string().trim().min(1, "message is required").max(2000),
+  history: z.array(tutorHistoryMessageSchema).max(40).optional().default([]),
+});
+
 // LLM output shape for grammar explanations.
 export const explanationSchema = z.object({
   explanation: z.string().trim().min(1).max(2000),
