@@ -1,154 +1,77 @@
-# Agent — Phase 1: Orchestration Loop
+# Gemini Tutor Agent
 
-## Objective
-
-Build and test a provider-independent agent orchestration loop without
-connecting to an LLM provider, database, or frontend.
-
-The loop receives a learner message, calls a model, executes requested
-tools, adds their results to conversation history, and returns a response.
-
-## Architecture
+The tutor endpoint connects the provider-independent orchestration loop to
+Google Gemini:
 
 ```text
-Learner Message
-      |
-      v
-   runTurn()
-      |
-      v
-   callModel()
-      |
-      v
-  Model Response
-      |
-      v
-  Tool Calls?
-   /       \
- Yes        No
-  |          |
-  v          v
-Validate    Return
-with Zod    Response
-  |
-  v
-Execute Tool
-  |
-  v
-Append Tool Result
-to Conversation History
-  |
-  v
-Call Model Again
+POST /api/ai/tutor
+  -> protectRoute (JWT cookie)
+  -> tutor controller
+  -> runTurn (tool validation, execution, history, limits, trace)
+  -> callGemini (Gemini request/response adapter)
 ```
 
-## Files
+The request body accepts a `message` and optional `history`. The response
+includes the tutor `text`, updated `history`, token `usage`, per-step `trace`,
+`modelCalls`, and `stopReason`. Clients pass the returned history on their next
+turn; the server does not persist tutor conversations.
 
-| File              | Responsibility                                                                  |
-| ----------------- | ------------------------------------------------------------------------------- |
-| `fakeModel.js`    | Returns scripted model responses for deterministic testing.                     |
-| `tools.js`        | Defines the available tools, descriptions, Zod schemas and execution functions. |
-| `runTurn.js`      | Implements the agent orchestration loop and tracing.                            |
-| `runTurn.test.js` | Tests the orchestration loop and failure scenarios.                             |
+## Model boundary
 
-## Model Response Contract
+`runTurn` calls a normalized model interface and does not depend on Gemini
+request types. `geminiModel.js` translates that interface to Gemini
+`generateContent` requests and maps text, function calls, and usage back.
+Gemini-specific function-call metadata, including thought signatures, is kept
+in assistant history so it can be sent back on subsequent model calls. Tool
+call IDs are preserved between function calls and their function responses.
 
-Every model adapter must eventually return the same structure:
+## Tools and current data
 
-```js
-{
-  text: "Response shown to the learner",
-  toolCalls: [
-    {
-      id: "call_1",
-      name: "lookup_examples",
-      args: {
-        query: "good morning"
-      }
-    }
-  ],
-  raw: null,
-  usage: {
-    inputTokens: 10,
-    outputTokens: 5
-  }
-}
-```
+- `lookup_examples(query)` returns up to three example sentences.
+- `get_past_mistakes()` returns sample learner mistakes.
 
-`toolCalls` can be an empty array when the model wants to respond directly.
+Both tools currently use hardcoded placeholder data; they are not connected
+to retrieval or persisted learner history. In particular,
+`lookup_examples` returns generic examples regardless of the query. A model
+may correctly say those results do not directly match a requested phrase.
+This is a retrieval-data limitation, not evidence that the tool result was
+lost. Do not present placeholder results as exact matches.
 
-## Available Tools
+Tool arguments are validated against each tool's Zod schema before execution.
+Unknown tools, invalid arguments, failures, and timeouts become safe tool
+results in history, allowing the model to continue without exposing internal
+exception details.
 
-### lookup_examples(query)
+## Limits and failures
 
-Returns up to three example sentences related to a query.
+- At most three Gemini model calls per turn; tools are disabled on the last.
+- At most three tool executions per model response.
+- Model calls time out after 15 seconds; tools time out after 5 seconds.
+- Empty responses, model failures, and tool requests on the final call have
+  explicit fallback text and a corresponding `stopReason`.
+- Each model call and tool execution is recorded in the response trace.
 
-### get_past_mistakes()
+## Configuration
 
-Returns the learner's previously identified mistakes and weak spots.
+Set `GEMINI_API_KEY` in `backend/.env`. `GEMINI_MODEL` optionally selects the
+tutor model and defaults to `gemini-2.5-flash`. See
+[`backend/.env.example`](../../.env.example) for the backend configuration
+template. The `jwt` cookie is issued by a successful login; it is not an
+environment setting or a substitute for `JWT_SECRET_KEY`.
 
-Both tools currently return hardcoded data. They will be connected to
-real retrieval and learner history in later phases.
+## Verification
 
-## Model Call Budget
-
-A maximum of three model calls is allowed per turn.
-
-| Call | Tools available |
-| ---- | --------------- |
-| 1    | Yes             |
-| 2    | Yes             |
-| 3    | No              |
-
-The final call is included in the three-call limit.
-
-If the model requests tools during the final call, those tools are not
-executed and a fallback response is returned.
-
-## Error Handling
-
-- Unknown tool names produce a safe tool error.
-- Invalid tool arguments are rejected by Zod.
-- Tool execution errors and timeouts produce short error results.
-- Stack traces and internal exception details are not exposed to the model.
-- Model errors and empty responses produce a fallback response.
-
-## Tracing
-
-Each model call and tool execution creates a trace entry.
-
-Trace entries record:
-
-- Step type (`model` or `tool`)
-- Tool name, where applicable
-- Latency
-- Token usage
-- Error information
-
-Total model token usage is also returned separately.
-
-## Running Tests
-
-Run the focused agent tests from the backend directory:
+Run deterministic unit and controller tests from `backend`:
 
 ```powershell
-npx vitest run src/agent/runTurn.test.js
+npx vitest run src/agent/runTurn.test.js src/agent/geminiModel.test.js src/controllers/tutor.controller.test.js src/lib/aiSchemas.test.js
 ```
 
-Run the complete backend suite:
+For an authenticated live endpoint check, start the backend and run:
 
 ```powershell
-npx vitest run
+.\scripts\test-tutor.ps1 -BackendUrl "http://localhost:5001"
 ```
 
-## Current Scope and Limitations
-
-- No Gemini or OpenRouter integration.
-- No MongoDB persistence.
-- No Express API integration.
-- No real retrieval or learner history.
-- No frontend integration.
-- Tools use fake data.
-
-The next phase will introduce a real model provider while preserving
-the model response contract and orchestration interface.
+The script prompts for a JWT cookie value securely and exercises a normal
+reply, a tool-assisted request, and a follow-up using returned history.
